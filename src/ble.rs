@@ -25,6 +25,9 @@ const SILENCE_TIMEOUT: Duration = Duration::from_secs(5);
 /// The cube answers a state request within milliseconds. If nothing decodes
 /// in this long, the packets are not what we think they are.
 const SYNC_TIMEOUT: Duration = Duration::from_secs(5);
+/// When to first ask for the battery level, and how often after that.
+const BATTERY_DELAY: Duration = Duration::from_secs(2);
+const BATTERY_INTERVAL: Duration = Duration::from_secs(60);
 
 pub struct FoundCube {
     pub peripheral: Peripheral,
@@ -36,6 +39,22 @@ pub struct FoundCube {
 pub enum Control {
     /// The cube is being held in its home pose right now (U up, F towards the solver).
     SetHome,
+    /// Disconnect and stop.
+    Shutdown,
+}
+
+/// Everything a front end needs to follow a cube across connections.
+#[derive(Clone, Debug, PartialEq)]
+pub enum LinkEvent {
+    /// Scanning for a cube.
+    Searching,
+    /// A cube was found and is being connected to.
+    Connecting { name: String, address: String },
+    /// Something the connected cube did. The first of these means the connection is up.
+    Cube(CubeEvent),
+    /// The connection ended, or could not be made. Unless it was stopped on
+    /// request, the search starts again.
+    Ended(Result<SessionEnd, String>),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -48,6 +67,8 @@ pub enum SessionEnd {
     WentSilent,
     /// Nobody is listening for events any more.
     ReceiverGone,
+    /// [`Control::Shutdown`] was received.
+    Stopped,
 }
 
 pub async fn default_adapter() -> Result<Adapter, Error> {
@@ -81,18 +102,51 @@ pub async fn find_cube(adapter: &Adapter) -> Result<FoundCube, Error> {
     }
 }
 
-/// Connects to `cube` and forwards everything it does to `events` until the
-/// connection ends. `mac` overrides the address used for decryption, for
-/// systems that do not expose the real one.
+/// Finds a cube, follows it, and starts over whenever the connection drops,
+/// until told to shut down. `emit` receives everything that happens and
+/// returns false once nobody is listening. `mac` overrides the address used
+/// for decryption, for systems that do not expose the real one.
+pub async fn run(
+    mac: Option<[u8; 6]>,
+    emit: &mut (dyn FnMut(LinkEvent) -> bool + Send),
+    controls: &mut mpsc::UnboundedReceiver<Control>,
+) -> Result<(), Error> {
+    let adapter = default_adapter().await?;
+    loop {
+        emit(LinkEvent::Searching);
+        let found = tokio::select! {
+            found = find_cube(&adapter) => found?,
+            control = controls.recv() => match control {
+                Some(Control::SetHome) => continue,
+                Some(Control::Shutdown) | None => return Ok(()),
+            },
+        };
+        emit(LinkEvent::Connecting { name: found.name, address: found.peripheral.address().to_string() });
+        let end = run_session(&adapter, &found.peripheral, mac, &mut |event| emit(LinkEvent::Cube(event)), controls).await;
+        let stop = matches!(end, Ok(SessionEnd::Stopped | SessionEnd::ReceiverGone));
+        let failed = end.is_err();
+        emit(LinkEvent::Ended(end.map_err(|error| error.to_string())));
+        if stop {
+            return Ok(());
+        }
+        if failed {
+            // Usually a cube that went back to sleep mid-connect. Do not spin.
+            tokio::time::sleep(Duration::from_secs(1)).await;
+        }
+    }
+}
+
+/// Connects to `cube` and passes everything it does to `emit` until the
+/// connection ends.
 pub async fn run_session(
     adapter: &Adapter,
     cube: &Peripheral,
     mac: Option<[u8; 6]>,
-    events: &mpsc::UnboundedSender<CubeEvent>,
+    emit: &mut (dyn FnMut(CubeEvent) -> bool + Send),
     controls: &mut mpsc::UnboundedReceiver<Control>,
 ) -> Result<SessionEnd, Error> {
     cube.connect_with_timeout(CONNECT_TIMEOUT).await?;
-    let result = stream(adapter, cube, mac, events, controls).await;
+    let result = stream(adapter, cube, mac, emit, controls).await;
     cube.disconnect().await.ok();
     result
 }
@@ -101,7 +155,7 @@ async fn stream(
     adapter: &Adapter,
     cube: &Peripheral,
     mac: Option<[u8; 6]>,
-    events: &mpsc::UnboundedSender<CubeEvent>,
+    emit: &mut (dyn FnMut(CubeEvent) -> bool + Send),
     controls: &mut mpsc::UnboundedReceiver<Control>,
 ) -> Result<SessionEnd, Error> {
     cube.discover_services().await?;
@@ -139,9 +193,12 @@ async fn stream(
             }
         })
     };
-    for command in [packet::REQUEST_HARDWARE, packet::REQUEST_FACELETS, packet::REQUEST_BATTERY] {
+    for command in [packet::REQUEST_FACELETS, packet::REQUEST_HARDWARE] {
         commands.send(command).ok();
     }
+    // The battery is asked about separately and a moment later: a request sent
+    // while the cube is still answering the hardware one gets no answer.
+    let mut battery_check = tokio::time::interval_at(tokio::time::Instant::now() + BATTERY_DELAY, BATTERY_INTERVAL);
 
     let started = Instant::now();
     let mut tracker = Tracker::new();
@@ -159,7 +216,7 @@ async fn stream(
                 crypter.decrypt(&mut data);
                 out.clear();
                 tracker.handle(&data, now, &mut out);
-                if out.events.drain(..).any(|event| events.send(event).is_err()) {
+                if out.events.drain(..).any(|event| !emit(event)) {
                     break SessionEnd::ReceiverGone;
                 }
                 for command in out.commands.drain(..) {
@@ -174,8 +231,12 @@ async fn stream(
                                 The address used for decryption is probably wrong; pass the real one with --mac".into());
                 }
             }
-            Some(control) = controls.recv() => match control {
-                Control::SetHome => tracker.set_home(),
+            _ = battery_check.tick() => {
+                commands.send(packet::REQUEST_BATTERY).ok();
+            }
+            control = controls.recv() => match control {
+                Some(Control::SetHome) => tracker.set_home(),
+                Some(Control::Shutdown) | None => break SessionEnd::Stopped,
             },
             event = central_events.next() => match event {
                 Some(CentralEvent::DeviceDisconnected(id)) if id == cube.id() => break SessionEnd::Disconnected,

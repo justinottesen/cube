@@ -186,6 +186,7 @@ pub struct OrientationTracker {
     /// time to follow drift and the way the solver holds the cube.
     basis: Option<Quat>,
     current: u8,
+    pose: Option<Quat>,
     first_sample: Option<Duration>,
     last_sample: Option<Duration>,
 }
@@ -200,7 +201,15 @@ impl OrientationTracker {
     /// The first sample after the gyro has settled is taken as the home
     /// pose; see [`Self::set_home`].
     pub fn new() -> Self {
-        Self { basis: None, current: 0, first_sample: None, last_sample: None }
+        Self { basis: None, current: 0, pose: None, first_sample: None, last_sample: None }
+    }
+
+    /// The cube's exact pose relative to home, not snapped to one of the 24:
+    /// the rotation (x, y, z, w) taking the cube's own axes (x = R, y = B,
+    /// z = U) to the solver's (x = right, y = back, z = up). `None` until the
+    /// gyro has settled.
+    pub fn pose(&self) -> Option<[f32; 4]> {
+        self.pose
     }
 
     pub fn orientation(&self) -> Orientation {
@@ -226,11 +235,13 @@ impl OrientationTracker {
         let Some(basis) = self.basis else {
             self.basis = Some(sample);
             self.current = 0;
+            self.pose = Some(IDENTITY);
             return Some(Change::Home);
         };
 
         // The cube's pose relative to home, to compare against the 24 clean ones.
         let pose = mul(conjugate(basis), sample);
+        self.pose = Some(pose);
         let distance = |index: u8| angle_between(pose, GROUP[index as usize].quat);
         let nearest = (0..GROUP.len() as u8).min_by(|&a, &b| distance(a).total_cmp(&distance(b))).unwrap();
         let previous = self.current;

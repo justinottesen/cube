@@ -5,6 +5,7 @@ pub mod ble;
 pub mod gan;
 pub mod moves;
 pub mod orientation;
+pub mod render;
 pub mod state;
 
 pub type Error = Box<dyn std::error::Error + Send + Sync>;

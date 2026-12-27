@@ -1,4 +1,4 @@
-use crate::moves::Move;
+use crate::moves::{Face, Move};
 
 /// Cube state at the cubie level, using Kociemba's conventions.
 ///
@@ -135,31 +135,32 @@ impl CubeState {
     /// The 54-character facelet string (faces in URFDLB order, row by row),
     /// the format solvers and most cubing tools exchange.
     pub fn facelets(&self) -> String {
-        const FACES: &[u8; 6] = b"URFDLB";
-        let mut out = [0u8; 54];
-        for (i, facelet) in out.iter_mut().enumerate() {
-            *facelet = FACES[i / 9];
-        }
+        self.stickers().iter().map(|face| face.letter()).collect()
+    }
+
+    /// The colour of each of the 54 stickers, named by the face whose centre
+    /// has that colour. Same order as [`Self::facelets`].
+    pub fn stickers(&self) -> [Face; 54] {
+        let mut out: [Face; 54] = std::array::from_fn(|i| Face::ALL[i / 9]);
         for i in 0..8 {
             for p in 0..3 {
                 out[CORNER_FACELETS[i][(p + self.co[i] as usize) % 3]] =
-                    FACES[CORNER_FACELETS[self.cp[i] as usize][p] / 9];
+                    Face::ALL[CORNER_FACELETS[self.cp[i] as usize][p] / 9];
             }
         }
         for i in 0..12 {
             for p in 0..2 {
                 out[EDGE_FACELETS[i][(p + self.eo[i] as usize) % 2]] =
-                    FACES[EDGE_FACELETS[self.ep[i] as usize][p] / 9];
+                    Face::ALL[EDGE_FACELETS[self.ep[i] as usize][p] / 9];
             }
         }
-        String::from_utf8(out.to_vec()).unwrap()
+        out
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::moves::Face;
 
     #[test]
     fn f_then_r_matches_the_reference_example() {

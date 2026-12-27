@@ -49,6 +49,8 @@ pub enum CubeEvent {
         /// Orientation as (x, y, z, w).
         quaternion: [f32; 4],
         velocity: [i8; 3],
+        /// The cube's pose relative to home; see [`OrientationTracker::pose`].
+        pose: Option<[f32; 4]>,
     },
     Battery(u8),
     Hardware(HardwareField),
@@ -209,8 +211,10 @@ impl Tracker {
             }
             Packet::Facelets { serial, state } => self.on_state(serial, state, now, out),
             Packet::Gyro { quaternion, velocity } => {
-                out.events.push(CubeEvent::Gyro { host: now, quaternion, velocity });
-                match self.orientation.update(quaternion, now) {
+                let change = self.orientation.update(quaternion, now);
+                let pose = self.orientation.pose();
+                out.events.push(CubeEvent::Gyro { host: now, quaternion, velocity, pose });
+                match change {
                     Some(Change::Home) => out.events.push(CubeEvent::OrientationHome),
                     Some(Change::Rotated(steps)) => {
                         for (rotation, orientation) in steps.into_iter().flatten() {
