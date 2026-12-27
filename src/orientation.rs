@@ -75,6 +75,26 @@ impl Rotation {
     }
 }
 
+impl Rotation {
+    /// Reads `x`, `y2`, `z'`.
+    pub fn parse(text: &str) -> Option<Self> {
+        let mut letters = text.chars();
+        let axis = match letters.next()? {
+            'x' => Axis::X,
+            'y' => Axis::Y,
+            'z' => Axis::Z,
+            _ => return None,
+        };
+        let quarters = match letters.as_str() {
+            "" => 1,
+            "2" => 2,
+            "'" => 3,
+            _ => return None,
+        };
+        Some(Self::new(axis, quarters))
+    }
+}
+
 impl fmt::Display for Rotation {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let axis = ["x", "y", "z"][self.axis as usize];

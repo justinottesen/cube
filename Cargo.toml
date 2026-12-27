@@ -13,12 +13,13 @@ futures = "0.3.34"
 glam = "0.34.4"
 min2phase = "0.2.4"
 png = "0.18.1"
+rusqlite = { version = "0.44.0", features = ["bundled"] }
+serde_json = "1.0.157"
 tokio = { version = "1.55.1", features = ["rt-multi-thread", "macros", "sync", "time", "signal"] }
 uuid = "1.30.0"
 
 [dev-dependencies]
 pollster = "1.0.3"
-serde_json = "1.0.157"
 
 # The solver is slow unoptimised, and with debug assertions on it prints a
 # line to the terminal for every scramble it finds.

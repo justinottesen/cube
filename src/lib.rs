@@ -4,6 +4,7 @@
 pub mod ble;
 pub mod gan;
 pub mod guide;
+pub mod logbook;
 pub mod moves;
 pub mod orientation;
 pub mod penalty;
@@ -12,6 +13,8 @@ pub mod scramble;
 pub mod session;
 pub mod solution;
 pub mod state;
+pub mod stats;
+pub mod store;
 pub mod timer;
 
 pub type Error = Box<dyn std::error::Error + Send + Sync>;

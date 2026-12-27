@@ -1,13 +1,13 @@
 //! The window: connection status, the scramble and how far along it the cube
-//! is, the timer, the 3D cube, the moves made so far, and the solves timed
-//! since it opened.
+//! is, the timer, the 3D cube, the moves made so far, and the sessions of
+//! solves with their statistics.
 
 use std::collections::VecDeque;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use cube::ble::{self, Control, LinkEvent};
 use cube::gan::CubeEvent;
@@ -17,9 +17,11 @@ use cube::penalty::{self, Outcome, Penalty};
 use cube::render::scene::pose_to_quat;
 use cube::render::{CubeRenderer, Scene};
 use cube::scramble::Scramble;
-use cube::session::{Session, Solve};
+use cube::logbook::Logbook;
+use cube::session::Solve;
 use cube::solution;
 use cube::state::CubeState;
+use cube::stats::Average;
 use cube::timer::{Phase, format_time};
 use eframe::egui_wgpu::{self, wgpu};
 use eframe::egui;
@@ -44,8 +46,8 @@ const HISTORY: usize = 400;
 /// they arrive; this stops it drawing thousands of frames a second instead.
 const FRAME_TIME: Duration = Duration::from_millis(8);
 /// Width of the list of times, and its width while one of them is opened up.
-const TIMES_WIDTH: f32 = 130.0;
-const TIMES_WIDTH_OPEN: f32 = 340.0;
+const TIMES_WIDTH: f32 = 310.0;
+const TIMES_WIDTH_OPEN: f32 = 370.0;
 /// Size of the scramble's letters.
 const SCRAMBLE_SIZE: f32 = 21.0;
 /// From this long into inspection the countdown is shown as a warning.
@@ -218,9 +220,37 @@ fn guide_text(guide: &Guide, visuals: &egui::Visuals) -> egui::text::LayoutJob {
     job
 }
 
+/// What was asked for in a solve's opened-up entry.
+enum DetailsAction {
+    /// Delete the solve. Asked once and confirmed once.
+    AskToDelete,
+    Delete,
+    Keep,
+}
+
+/// One row of the times list, as coloured text: its number, the time as a
+/// link, and the averages of five and of twelve that end with it.
+fn times_row(number: usize, solve: &Solve, ao5: Option<Average>, ao12: Option<Average>, open: bool, visuals: &egui::Visuals) -> egui::text::LayoutJob {
+    let mut job = egui::text::LayoutJob::default();
+    let mut add = |text: String, color| {
+        job.append(&text, 0.0, egui::TextFormat { font_id: egui::FontId::monospace(13.0), color, ..Default::default() });
+    };
+    add(format!("{number:>4}. "), visuals.weak_text_color());
+    add(format!("{:>9}", solve.outcome()), if open { visuals.strong_text_color() } else { visuals.hyperlink_color });
+    for average in [ao5, ao12] {
+        match average {
+            Some(average) => add(format!("  {average:>8}"), visuals.text_color()),
+            None => add(format!("  {:>8}", "-"), visuals.weak_text_color()),
+        }
+    }
+    job
+}
+
 /// The opened-up entry of the times list: the time, any penalty and what it
-/// was for, the scramble, the solution.
-fn solve_details(ui: &mut egui::Ui, solve: &Solve) {
+/// was for, the scramble, the solution. `deleting` is whether deleting it
+/// has been asked for and awaits a yes.
+fn solve_details(ui: &mut egui::Ui, solve: &Solve, deleting: bool) -> Option<DetailsAction> {
+    let mut action = None;
     egui::Frame::group(ui.style()).show(ui, |ui| {
         ui.set_width(ui.available_width());
         let mono = |text: String| egui::RichText::new(text).monospace();
@@ -263,7 +293,23 @@ fn solve_details(ui: &mut egui::Ui, solve: &Solve) {
         if solve.lost_moves {
             ui.colored_label(AMBER, "Some moves were lost on the way from the cube, so this is incomplete.");
         }
+
+        ui.add_space(8.0);
+        ui.horizontal(|ui| {
+            if deleting {
+                ui.label("Delete this solve for good?");
+                if ui.button(egui::RichText::new("Delete").color(RED)).clicked() {
+                    action = Some(DetailsAction::Delete);
+                }
+                if ui.button("Keep").clicked() {
+                    action = Some(DetailsAction::Keep);
+                }
+            } else if ui.small_button("Delete solve").on_hover_text("Take this solve out of the session").clicked() {
+                action = Some(DetailsAction::AskToDelete);
+            }
+        });
     });
+    action
 }
 
 pub struct App {
@@ -276,12 +322,23 @@ pub struct App {
     history: VecDeque<String>,
     solved: bool,
 
-    /// The timer, the scramble, inspection and the solves: everything about
-    /// the attempts themselves. Kept only while the window is open, for now.
-    session: Session,
+    /// The sessions of solves, and in `book.session` the timer, the
+    /// scramble, inspection and the solves of the session on show:
+    /// everything about the attempts themselves.
+    book: Logbook,
     scrambles: mpsc::Receiver<Scramble>,
     /// The solve in the list whose details are open.
     expanded: Option<usize>,
+    /// Deleting that solve has been asked for and awaits a yes.
+    deleting: bool,
+    /// The height of one row of the times list with the gap below it, and of
+    /// the opened-up details, as they came out the last time they were drawn.
+    row_pitch: f32,
+    details_height: f32,
+    /// The new name being typed for the session on show, and whether the
+    /// box for it still has to be given the keyboard.
+    renaming: Option<String>,
+    rename_wants_focus: bool,
     /// A reading of the cube link's clock and the moment it was taken, for
     /// placing the cube's events on the timer's clock.
     link_clock: Option<(Duration, Instant)>,
@@ -308,9 +365,15 @@ impl App {
             display: Display::new(),
             history: VecDeque::new(),
             solved: true,
-            session: Session::new(),
+            book: Logbook::open(options.data),
             scrambles: scramble_supply(context.egui_ctx.clone()),
             expanded: None,
+            deleting: false,
+            // A first guess, put right by the first frame.
+            row_pitch: 19.0,
+            details_height: 300.0,
+            renaming: None,
+            rename_wants_focus: false,
             link_clock: None,
             renderer: CubeRenderer::new(&gpu.device),
             gpu,
@@ -322,6 +385,19 @@ impl App {
             started: Instant::now(),
         })
     }
+
+    fn show_session(&mut self, index: usize) {
+        if self.book.show_session(index) {
+            (self.expanded, self.deleting) = (None, false);
+        }
+    }
+
+    fn delete_solve(&mut self, index: usize) {
+        if self.book.delete_solve(index) {
+            (self.expanded, self.deleting) = (None, false);
+        }
+    }
+
 
     fn handle(&mut self, event: LinkEvent, arrived: Instant) {
         match event {
@@ -355,7 +431,7 @@ impl App {
         self.battery = None;
         // The next connection keeps its own clock.
         self.link_clock = None;
-        self.session.cube_gone();
+        self.book.session.cube_gone();
     }
 
     fn handle_cube(&mut self, event: CubeEvent, arrived: Instant) {
@@ -363,7 +439,7 @@ impl App {
             CubeEvent::Synced { state } | CubeEvent::Resynced { state } => {
                 self.display.reset(state);
                 self.solved = state.is_solved();
-                self.session.cube_synced(state, arrived);
+                self.book.session.cube_synced(state, arrived);
             }
             CubeEvent::Move(event) => {
                 // The drawing works in the cube's own terms; the strip and the solution, the solver's.
@@ -371,12 +447,12 @@ impl App {
                 self.remember(event.seen().to_string());
                 self.solved = event.state.is_solved();
                 let at = self.happened(event.host, arrived);
-                self.session.cube_turned(event.mv, event.state, event.orientation, at);
+                self.book.session.cube_turned(event.mv, event.state, event.orientation, at);
             }
             CubeEvent::Rotation(event) => {
                 self.remember(event.rotation.to_string());
                 let at = self.happened(event.host, arrived);
-                self.session.cube_rotated(event.rotation, event.orientation, at);
+                self.book.session.cube_rotated(event.rotation, event.orientation, at);
             }
             CubeEvent::Gyro { host, pose, .. } => {
                 // Gyro readings are passed on the moment they come in, many
@@ -386,7 +462,7 @@ impl App {
                     self.display.pose = pose_to_quat(pose);
                 }
             }
-            CubeEvent::OrientationHome => self.session.cube_home(),
+            CubeEvent::OrientationHome => self.book.session.cube_home(),
             CubeEvent::Battery(level) => self.battery = Some(level),
             CubeEvent::Hardware(_) => {}
         }
@@ -418,6 +494,10 @@ impl App {
     /// Reads the keyboard. Runs first thing each frame, so that the times
     /// taken here are as close as possible to when the keys really moved.
     fn handle_keys(&mut self, ui: &egui::Ui, now: Instant) {
+        if self.renaming.is_some() {
+            // The keyboard is busy typing a name. It can only come to this with the timer idle.
+            return;
+        }
         // Nothing here takes typed text, and a button holding the keyboard
         // focus would be pressed by Space, the timer's key.
         ui.ctx().memory_mut(|memory| {
@@ -430,31 +510,31 @@ impl App {
             match event {
                 egui::Event::Key { key, pressed: true, repeat: false, .. } => self.key_down(key, now),
                 egui::Event::Key { key: egui::Key::Space, pressed: false, .. } => {
-                    if self.session.start_key_up(now) {
+                    if self.book.session.start_key_up(now) {
                         // From here on the strip holds the solve, not the scrambling.
                         self.history.clear();
                     }
                 }
-                egui::Event::WindowFocused(false) => self.session.cancel_hold(),
+                egui::Event::WindowFocused(false) => self.book.session.cancel_hold(),
                 _ => {}
             }
         }
         if !focused {
             // The release of a held key would go to some other window.
-            self.session.cancel_hold();
+            self.book.session.cancel_hold();
         }
     }
 
     fn key_down(&mut self, key: egui::Key, now: Instant) {
-        let idle = self.session.phase(now) == Phase::Idle;
-        if self.session.key_down(key == egui::Key::Space, now) {
+        let idle = self.book.session.phase(now) == Phase::Idle;
+        if self.book.session.key_down(key == egui::Key::Space, now, SystemTime::now()) {
             // That key stopped the timer, and means nothing else.
             return;
         }
         match key {
-            egui::Key::Escape => self.session.cancel_hold(),
+            egui::Key::Escape => self.book.session.cancel_hold(),
             egui::Key::H if idle => self.set_home(),
-            egui::Key::N if idle => self.session.skip_scramble(),
+            egui::Key::N if idle => self.book.session.skip_scramble(),
             _ => {}
         }
     }
@@ -484,11 +564,11 @@ impl App {
                 if button.on_hover_text(hint).on_disabled_hover_text(hint).clicked() {
                     self.set_home();
                 }
-                let button = ui.add_enabled(idle && self.session.scramble().is_some(), egui::Button::new("New scramble"));
+                let button = ui.add_enabled(idle && self.book.session.scramble().is_some(), egui::Button::new("New scramble"));
                 let hint = "Skip this scramble and show another (or N). \
                             The cube does not have to be solved first: the turns shown lead to the scramble from wherever it is.";
                 if button.on_hover_text(hint).clicked() {
-                    self.session.skip_scramble();
+                    self.book.session.skip_scramble();
                 }
             });
         });
@@ -496,7 +576,7 @@ impl App {
 
     fn scramble_panel(&mut self, ui: &mut egui::Ui) {
         let plain = |text: String| egui::RichText::new(text).monospace().size(SCRAMBLE_SIZE);
-        ui.vertical_centered(|ui| match (self.session.guide(), self.session.scramble()) {
+        ui.vertical_centered(|ui| match (self.book.session.guide(), self.book.session.scramble()) {
             (Some(guide), _) => {
                 ui.label(guide_text(guide, ui.visuals()));
             }
@@ -511,12 +591,12 @@ impl App {
     }
 
     fn timer_display(&mut self, ui: &mut egui::Ui, now: Instant) {
-        let phase = self.session.phase(now);
-        let inspection = self.session.inspection(now);
-        let last = self.session.solves().last();
+        let phase = self.book.session.phase(now);
+        let inspection = self.book.session.inspection(now);
+        let last = self.book.session.solves().last();
         let plain = ui.visuals().strong_text_color();
         let (text, colour) = match (phase, inspection) {
-            (Phase::Running, _) => (format_time(self.session.timer().shown(now)), plain),
+            (Phase::Running, _) => (format_time(self.book.session.timer().shown(now)), plain),
             // The countdown, which goes on while the start key is held.
             (_, Some(elapsed)) => {
                 let colour = match elapsed {
@@ -539,7 +619,7 @@ impl App {
             (Phase::Holding, _) => "Keep holding",
             (Phase::Armed, _) => "Let go to start",
             (Phase::Idle, true) => "Inspection - hold Space, then let go to start",
-            (Phase::Idle, false) if self.session.guide().is_some() => "Scramble the cube: inspection starts when it is done",
+            (Phase::Idle, false) if self.book.session.guide().is_some() => "Scramble the cube: inspection starts when it is done",
             (Phase::Idle, false) => "Hold Space, then let go to start",
         };
         ui.vertical_centered(|ui| {
@@ -556,34 +636,143 @@ impl App {
         });
     }
 
-    fn times_list(&mut self, ui: &mut egui::Ui) {
-        ui.add_space(4.0);
-        ui.horizontal(|ui| {
-            ui.strong("Times");
-            ui.weak(match self.session.solves().len() {
-                0 => "none yet".to_owned(),
-                count => format!("({count})"),
-            });
-        });
-        ui.separator();
-        let mut clicked = None;
-        egui::ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
-            // Newest first.
-            for (index, solve) in self.session.solves().iter().enumerate().rev() {
-                let open = self.expanded == Some(index);
-                let line = egui::RichText::new(format!("{:>3}. {:>8}", index + 1, solve.outcome())).monospace();
-                let hint = if open { "Hide the scramble and solution" } else { "Show the scramble and solution" };
-                if ui.link(if open { line.strong() } else { line }).on_hover_text(hint).clicked() {
-                    clicked = Some(index);
+    /// Which session is on show, with the means to change, add and rename.
+    fn session_picker(&mut self, ui: &mut egui::Ui, idle: bool) {
+        if let Some(name) = &mut self.renaming {
+            let done = ui.horizontal(|ui| {
+                let hint = "Enter to keep the name, Escape to leave it as it was";
+                let box_ = ui.add(egui::TextEdit::singleline(name).desired_width(ui.available_width() - 8.0)).on_hover_text(hint);
+                if std::mem::take(&mut self.rename_wants_focus) {
+                    box_.request_focus();
                 }
-                if open {
-                    solve_details(ui, solve);
-                    ui.add_space(4.0);
+                // Losing the keyboard ends it; Enter is the way that keeps the name.
+                box_.lost_focus().then(|| ui.input(|input| input.key_pressed(egui::Key::Enter)))
+            });
+            if let Some(keep) = done.inner {
+                let name = self.renaming.take().unwrap_or_default();
+                if keep {
+                    self.book.rename_session(&name);
                 }
             }
+            return;
+        }
+        let Some(name) = self.book.sessions().get(self.book.current()).map(|session| session.name.clone()) else {
+            ui.strong("Times");
+            return;
+        };
+        let mut chosen = None;
+        ui.horizontal(|ui| {
+            ui.add_enabled_ui(idle, |ui| {
+                egui::ComboBox::from_id_salt("session").selected_text(&name).width(150.0).show_ui(ui, |ui| {
+                    for (index, session) in self.book.sessions().iter().enumerate() {
+                        if ui.selectable_label(index == self.book.current(), &session.name).clicked() {
+                            chosen = Some(index);
+                        }
+                    }
+                });
+                if ui.button("New").on_hover_text("Start a new, empty session").clicked() && self.book.new_session() {
+                    (self.expanded, self.deleting) = (None, false);
+                }
+                if ui.button("Rename").clicked() {
+                    (self.renaming, self.rename_wants_focus) = (Some(name.clone()), true);
+                }
+            });
         });
+        if let Some(index) = chosen.filter(|&index| index != self.book.current()) {
+            self.show_session(index);
+        }
+    }
+
+    /// The session's figures: its best single, its best averages, its mean.
+    fn stats_block(&self, ui: &mut egui::Ui) {
+        let time = |time: Option<Duration>| egui::RichText::new(time.map_or("-".to_owned(), format_time)).monospace();
+        let (stats, solves) = (self.book.stats(), self.book.session.solves().len());
+        egui::Grid::new("stats").num_columns(3).spacing([14.0, 3.0]).show(ui, |ui| {
+            for (name, value) in [("Best", stats.best), ("Best ao5", stats.best_ao5), ("Best ao12", stats.best_ao12)] {
+                ui.weak(name);
+                ui.label(time(value));
+                ui.end_row();
+            }
+            ui.weak("Average");
+            ui.label(time(stats.mean));
+            // The mean has no place for a DNF, so say how many solves it speaks for.
+            ui.weak(match (stats.counted, solves) {
+                (_, 0) => "no solves yet".to_owned(),
+                (1, 1) => "of 1 solve".to_owned(),
+                (counted, solves) if counted == solves => format!("of {solves} solves"),
+                (counted, solves) => format!("of {counted}; {} DNF", solves - counted),
+            });
+            ui.end_row();
+        });
+    }
+
+    fn times_list(&mut self, ui: &mut egui::Ui, idle: bool) {
+        ui.add_space(4.0);
+        self.session_picker(ui, idle);
+        if let Some(error) = self.book.error() {
+            ui.colored_label(RED, format!("Solves are not being saved: {error}"));
+        }
+        ui.add_space(4.0);
+        self.stats_block(ui);
+        ui.separator();
+        ui.label(egui::RichText::new(format!("{:>5} {:>9}  {:>8}  {:>8}", "", "time", "ao5", "ao12")).monospace().weak());
+
+        // Only the rows in view are laid out: a session can run to thousands
+        // of solves, and all of them every frame would slow the timer down.
+        // That takes knowing where each row is without laying it out, which
+        // goes by the heights measured the frame before.
+        let (solves, stats) = (self.book.session.solves(), self.book.stats());
+        let (pitch, details) = (self.row_pitch, self.details_height);
+        // Places count down the list: the newest solve is at place 0.
+        let open_place = self.expanded.filter(|&index| index < solves.len()).map(|index| solves.len() - 1 - index);
+        let top_of = |place: usize| place as f32 * pitch + if open_place.is_some_and(|open| place > open) { details } else { 0.0 };
+        let (mut clicked, mut action, mut measured) = (None, None, (pitch, details));
+        egui::ScrollArea::vertical().auto_shrink(false).show_viewport(ui, |ui, viewport| {
+            ui.set_height(top_of(solves.len()));
+            let first = match open_place {
+                // Scrolled into the open solve's details: start from its row, so they are drawn.
+                Some(open) if viewport.min.y >= top_of(open) && viewport.min.y < top_of(open + 1) => open,
+                Some(open) if viewport.min.y >= top_of(open + 1) => ((viewport.min.y - details) / pitch) as usize,
+                _ => (viewport.min.y.max(0.0) / pitch) as usize,
+            };
+            let first = first.min(solves.len());
+            let visible = egui::Rect::from_x_y_ranges(ui.max_rect().x_range(), ui.max_rect().top() + top_of(first)..=ui.max_rect().bottom());
+            ui.scope_builder(egui::UiBuilder::new().max_rect(visible), |ui| {
+                // So that each row is the same widget to egui wherever the list is scrolled to.
+                ui.skip_ahead_auto_ids(first);
+                for place in first..solves.len() {
+                    if top_of(place) > viewport.max.y {
+                        break;
+                    }
+                    let index = solves.len() - 1 - place;
+                    let (solve, open) = (&solves[index], open_place == Some(place));
+                    let average = |averages: &[Option<Average>]| averages.get(index).copied().flatten();
+                    let row = times_row(index + 1, solve, average(&stats.ao5), average(&stats.ao12), open, ui.visuals());
+                    let hint = if open { "Hide the scramble and solution" } else { "Show the scramble and solution" };
+                    let row_top = ui.cursor().top();
+                    let row = ui.add(egui::Label::new(row).selectable(false).sense(egui::Sense::click()));
+                    if row.on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text(hint).clicked() {
+                        clicked = Some(index);
+                    }
+                    measured.0 = ui.cursor().top() - row_top;
+                    if open {
+                        let details_top = ui.cursor().top();
+                        action = solve_details(ui, solve, self.deleting).map(|action| (index, action));
+                        ui.add_space(4.0);
+                        measured.1 = ui.cursor().top() - details_top;
+                    }
+                }
+            });
+        });
+        (self.row_pitch, self.details_height) = measured;
         if let Some(index) = clicked {
-            self.expanded = (self.expanded != Some(index)).then_some(index);
+            (self.expanded, self.deleting) = ((self.expanded != Some(index)).then_some(index), false);
+        }
+        match action {
+            Some((_, DetailsAction::AskToDelete)) => self.deleting = true,
+            Some((_, DetailsAction::Keep)) => self.deleting = false,
+            Some((index, DetailsAction::Delete)) => self.delete_solve(index),
+            None => {}
         }
     }
 
@@ -673,22 +862,23 @@ impl eframe::App for App {
         }
         let now = Instant::now();
         self.handle_keys(ui, now);
-        if self.session.scramble().is_none()
+        self.book.save_changes();
+        if self.book.session.scramble().is_none()
             && let Ok(scramble) = self.scrambles.try_recv()
         {
-            self.session.give_scramble(scramble, now);
+            self.book.session.give_scramble(scramble, now);
         }
 
         let elapsed = now.duration_since(self.last_frame).as_secs_f32().min(0.1);
         self.last_frame = now;
-        let phase = self.session.phase(now);
+        let phase = self.book.session.phase(now);
         if self.display.advance(elapsed) || phase == Phase::Running {
             ui.ctx().request_repaint_after(FRAME_TIME);
-        } else if let Some(arms_at) = self.session.timer().arms_at(now) {
+        } else if let Some(arms_at) = self.book.session.timer().arms_at(now) {
             // Nothing else will wake the window to turn the timer green.
             ui.ctx().request_repaint_after(arms_at.saturating_duration_since(now));
         }
-        if self.session.inspection(now).is_some_and(|elapsed| elapsed <= penalty::INSPECTION_LIMIT) {
+        if self.book.session.inspection(now).is_some_and(|elapsed| elapsed <= penalty::INSPECTION_LIMIT) {
             // The countdown changes once a second, and must not be late doing it.
             ui.ctx().request_repaint_after(Duration::from_millis(50));
         }
@@ -703,7 +893,10 @@ impl eframe::App for App {
             self.scramble_panel(ui);
             ui.add_space(10.0);
         });
-        egui::Panel::right("times").resizable(false).exact_size(self.times_width()).show(ui, |ui| self.times_list(ui));
+        egui::Panel::right("times")
+            .resizable(false)
+            .exact_size(self.times_width())
+            .show(ui, |ui| self.times_list(ui, phase == Phase::Idle));
         egui::Panel::bottom("history").show(ui, |ui| {
             ui.add_space(6.0);
             self.history_strip(ui);

@@ -1,0 +1,186 @@
+//! The sessions of solves and the file they are kept in, with the session
+//! on show loaded into a [`Session`] to be added to.
+//!
+//! Nothing here stops the timer working. If the file cannot be opened or
+//! written, solving goes on in memory and [`Logbook::error`] says what is
+//! wrong, for as long as it is.
+
+use std::path::PathBuf;
+use std::time::SystemTime;
+
+use crate::Error;
+use crate::penalty::Outcome;
+use crate::session::{Session, Solve, Unsaved};
+use crate::stats::Stats;
+use crate::store::{Store, StoredSession};
+
+pub struct Logbook {
+    /// The timer, the scramble, and the solves of the session on show.
+    /// After anything that can add or alter a solve, call [`Self::save_changes`].
+    pub session: Session,
+    /// `None` if the file could not be opened.
+    store: Option<Store>,
+    /// The stored sessions, oldest first, and which of them is on show.
+    sessions: Vec<StoredSession>,
+    current: usize,
+    /// For each solve on show, the id it is stored under, if it was stored.
+    solve_ids: Vec<Option<i64>>,
+    stats: Stats,
+    error: Option<String>,
+}
+
+impl Logbook {
+    /// Opens the file of solves at `path`, or in the usual place, and puts
+    /// the session on show that was on show last time. A new file gets a
+    /// first session.
+    pub fn open(path: Option<PathBuf>) -> Self {
+        let mut book = Self {
+            session: Session::new(),
+            store: None,
+            sessions: Vec::new(),
+            current: 0,
+            solve_ids: Vec::new(),
+            stats: Stats::default(),
+            error: None,
+        };
+        let Some(path) = path.or_else(Store::default_path) else {
+            book.error = Some("there is no home directory to keep them in".to_owned());
+            return book;
+        };
+        let opened = || -> Result<(Store, Vec<StoredSession>, usize), Error> {
+            let store = Store::open(&path)?;
+            let mut sessions = store.sessions()?;
+            if sessions.is_empty() {
+                sessions.push(store.create_session("Session 1", SystemTime::now())?);
+            }
+            let last_shown = store.current_session()?;
+            let current = sessions.iter().position(|session| Some(session.id) == last_shown).unwrap_or(sessions.len() - 1);
+            Ok((store, sessions, current))
+        };
+        match opened() {
+            Ok((store, sessions, current)) => {
+                (book.store, book.sessions) = (Some(store), sessions);
+                book.show_session(current);
+            }
+            Err(error) => book.error = Some(format!("{}: {error}", path.display())),
+        }
+        book
+    }
+
+    /// The stored sessions, oldest first. Empty if there is no file.
+    pub fn sessions(&self) -> &[StoredSession] {
+        &self.sessions
+    }
+
+    /// Which of [`Self::sessions`] is on show.
+    pub fn current(&self) -> usize {
+        self.current
+    }
+
+    /// Figures for the solves on show.
+    pub fn stats(&self) -> &Stats {
+        &self.stats
+    }
+
+    /// What is wrong with storing, if the last attempt at it failed.
+    pub fn error(&self) -> Option<&str> {
+        self.error.as_deref()
+    }
+
+    /// Does something with the store and the id of the session on show.
+    /// A failure is kept to be shown, and comes back as `None`.
+    fn stored<T>(&mut self, action: impl FnOnce(&Store, i64) -> Result<T, Error>) -> Option<T> {
+        let (store, session) = (self.store.as_ref()?, self.sessions.get(self.current)?);
+        match action(store, session.id) {
+            Ok(value) => {
+                self.error = None;
+                Some(value)
+            }
+            Err(error) => {
+                self.error = Some(error.to_string());
+                None
+            }
+        }
+    }
+
+    /// Puts one of the stored sessions on show. Returns whether it did: not
+    /// during a solve, and not if its solves cannot be read.
+    pub fn show_session(&mut self, index: usize) -> bool {
+        let Some(id) = self.sessions.get(index).map(|session| session.id) else {
+            return false;
+        };
+        self.save_changes();
+        let Some(solves) = self.stored(|store, _| store.solves(id)) else {
+            return false;
+        };
+        let (ids, solves): (Vec<_>, Vec<_>) = solves.into_iter().map(|(id, record)| (Some(id), Solve::restored(record))).unzip();
+        if !self.session.replace_solves(solves) {
+            return false;
+        }
+        (self.current, self.solve_ids) = (index, ids);
+        self.refresh_stats();
+        self.stored(|store, _| store.set_current_session(id));
+        true
+    }
+
+    /// Starts a new, empty session and puts it on show.
+    pub fn new_session(&mut self) -> bool {
+        // The first "Session N" not taken.
+        let taken = |name: &String| self.sessions.iter().any(|session| &session.name == name);
+        let name = (self.sessions.len() + 1..).map(|number| format!("Session {number}")).find(|name| !taken(name)).unwrap();
+        let Some(session) = self.stored(|store, _| store.create_session(&name, SystemTime::now())) else {
+            return false;
+        };
+        self.sessions.push(session);
+        self.show_session(self.sessions.len() - 1)
+    }
+
+    /// Renames the session on show. An empty name is ignored.
+    pub fn rename_session(&mut self, name: &str) {
+        let name = name.trim();
+        if !name.is_empty() && self.stored(|store, id| store.rename_session(id, name)).is_some() {
+            self.sessions[self.current].name = name.to_owned();
+        }
+    }
+
+    /// Writes down what has happened to the list of solves since last time.
+    pub fn save_changes(&mut self) {
+        let Some(change) = self.session.take_unsaved() else {
+            return;
+        };
+        self.refresh_stats();
+        let Some(record) = self.session.solves().last().map(Solve::record) else {
+            return;
+        };
+        match change {
+            Unsaved::Added => {
+                let id = self.stored(|store, session| store.add_solve(session, &record));
+                self.solve_ids.push(id);
+            }
+            Unsaved::Altered => {
+                if let Some(&Some(id)) = self.solve_ids.last() {
+                    self.stored(|store, _| store.update_solve(id, &record));
+                }
+            }
+        }
+    }
+
+    /// Takes a solve out of the session on show, for good. Counts from the
+    /// oldest at 0. Returns whether there was one.
+    pub fn delete_solve(&mut self, index: usize) -> bool {
+        self.save_changes();
+        if self.session.remove_solve(index).is_none() {
+            return false;
+        }
+        if let Some(id) = self.solve_ids.remove(index) {
+            self.stored(|store, _| store.delete_solve(id));
+        }
+        self.refresh_stats();
+        true
+    }
+
+    fn refresh_stats(&mut self) {
+        let results: Vec<Outcome> = self.session.solves().iter().map(Solve::outcome).collect();
+        self.stats = Stats::of(&results);
+    }
+}

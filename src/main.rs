@@ -10,7 +10,7 @@ use cube::gan::crypto::parse_mac;
 use eframe::egui;
 
 const USAGE: &str = "\
-Usage: cube [--mac AA:BB:CC:DD:EE:FF] [--screenshot FILE.png]
+Usage: cube [--mac AA:BB:CC:DD:EE:FF] [--data FILE.db] [--screenshot FILE.png]
 
 Opens a window with a scramble, a timer, and a picture that mirrors a GAN
 smart cube: every turn, and how it is held. Turn a face to wake the cube.
@@ -24,17 +24,24 @@ to take back a wrong turn, and 15 seconds of inspection start by themselves
 when the scramble is done. Starting late, turning before the start, stopping
 before the cube is solved or turning it just after are recorded as +2 or DNF.
 
+Solves are kept in sessions, with their scrambles and every turn the cube
+reported, in an SQLite file: ~/.local/share/cube/solves.db unless --data says
+otherwise.
+
   --mac ADDRESS       decrypt with this address instead of the one the system reports
+  --data FILE         keep solves in this file, which is made if it is not there
   --screenshot FILE   save a picture of the window eight seconds after start-up, then quit
                       (for checking the interface without looking at the screen)";
 
 pub struct Options {
     pub mac: Option<[u8; 6]>,
     pub screenshot: Option<PathBuf>,
+    /// The file of solves, if not the usual one.
+    pub data: Option<PathBuf>,
 }
 
 fn parse_args() -> Result<Options, String> {
-    let mut options = Options { mac: None, screenshot: None };
+    let mut options = Options { mac: None, screenshot: None, data: None };
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
         match arg.as_str() {
@@ -42,6 +49,7 @@ fn parse_args() -> Result<Options, String> {
                 let value = args.next().ok_or("--mac needs an address")?;
                 options.mac = Some(parse_mac(&value).ok_or(format!("not a MAC address: {value}"))?);
             }
+            "--data" => options.data = Some(args.next().ok_or("--data needs a file name")?.into()),
             "--screenshot" => options.screenshot = Some(args.next().ok_or("--screenshot needs a file name")?.into()),
             "-h" | "--help" => return Err(USAGE.into()),
             other => return Err(format!("unknown argument: {other}\n\n{USAGE}")),
@@ -62,7 +70,7 @@ fn main() -> ExitCode {
         viewport: egui::ViewportBuilder::default()
             .with_title("Cube")
             .with_app_id("cube")
-            .with_inner_size([900.0, 720.0])
+            .with_inner_size([1040.0, 720.0])
             .with_min_inner_size([480.0, 420.0]),
         ..Default::default()
     };

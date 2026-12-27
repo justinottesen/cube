@@ -47,6 +47,22 @@ pub enum Action {
     Rotation(Rotation),
 }
 
+impl Action {
+    /// Reads what [`fmt::Display`] writes: `R'` for a turn, `x2` for a rotation.
+    pub fn parse(text: &str) -> Option<Self> {
+        Move::parse(text).map(Action::Turn).or_else(|| Rotation::parse(text).map(Action::Rotation))
+    }
+}
+
+impl fmt::Display for Action {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Action::Turn(mv) => mv.fmt(f),
+            Action::Rotation(rotation) => rotation.fmt(f),
+        }
+    }
+}
+
 /// Which part of the cube a step turns.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Layers {
@@ -646,6 +662,18 @@ mod tests {
             );
             assert!(simple.len() <= events.len());
             assert!(simple.iter().all(|step| (1..=3).contains(&step.quarters)));
+        }
+    }
+
+    #[test]
+    fn what_the_cube_reported_reads_back_as_written() {
+        for text in ["R", "U'", "B", "x", "y2", "z'"] {
+            assert_eq!(Action::parse(text).unwrap().to_string(), text);
+        }
+        assert_eq!(Action::parse("R'"), Some(Action::Turn(Move::new(Face::R, true))));
+        assert_eq!(Action::parse("y2"), Some(Action::Rotation(Rotation::new(Axis::Y, 2))));
+        for text in ["", "R2", "M", "x3", "r", "R' "] {
+            assert_eq!(Action::parse(text), None, "{text:?}");
         }
     }
 

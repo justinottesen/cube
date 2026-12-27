@@ -45,6 +45,20 @@ impl Move {
     }
 }
 
+impl Move {
+    /// Reads `R` or `R'`.
+    pub fn parse(text: &str) -> Option<Self> {
+        let mut letters = text.chars();
+        let letter = letters.next()?;
+        let face = Face::ALL.into_iter().find(|face| face.letter() == letter)?;
+        match letters.as_str() {
+            "" => Some(Self::new(face, false)),
+            "'" => Some(Self::new(face, true)),
+            _ => None,
+        }
+    }
+}
+
 impl fmt::Display for Move {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let text = [self.face.letter() as u8, b'\''];
