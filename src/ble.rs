@@ -31,6 +31,13 @@ pub struct FoundCube {
     pub name: String,
 }
 
+/// Instructions for a running session.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Control {
+    /// The cube is being held in its home pose right now (U up, F towards the solver).
+    SetHome,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SessionEnd {
     /// The system reported the link as closed.
@@ -82,9 +89,10 @@ pub async fn run_session(
     cube: &Peripheral,
     mac: Option<[u8; 6]>,
     events: &mpsc::UnboundedSender<CubeEvent>,
+    controls: &mut mpsc::UnboundedReceiver<Control>,
 ) -> Result<SessionEnd, Error> {
     cube.connect_with_timeout(CONNECT_TIMEOUT).await?;
-    let result = stream(adapter, cube, mac, events).await;
+    let result = stream(adapter, cube, mac, events, controls).await;
     cube.disconnect().await.ok();
     result
 }
@@ -94,6 +102,7 @@ async fn stream(
     cube: &Peripheral,
     mac: Option<[u8; 6]>,
     events: &mpsc::UnboundedSender<CubeEvent>,
+    controls: &mut mpsc::UnboundedReceiver<Control>,
 ) -> Result<SessionEnd, Error> {
     cube.discover_services().await?;
     let characteristics = cube.characteristics();
@@ -165,6 +174,9 @@ async fn stream(
                                 The address used for decryption is probably wrong; pass the real one with --mac".into());
                 }
             }
+            Some(control) = controls.recv() => match control {
+                Control::SetHome => tracker.set_home(),
+            },
             event = central_events.next() => match event {
                 Some(CentralEvent::DeviceDisconnected(id)) if id == cube.id() => break SessionEnd::Disconnected,
                 Some(_) => {}

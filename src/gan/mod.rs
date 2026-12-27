@@ -8,4 +8,4 @@ pub mod packet;
 pub mod tracker;
 
 pub use crypto::Crypter;
-pub use tracker::{CubeEvent, MoveEvent, Output, Tracker};
+pub use tracker::{CubeEvent, MoveEvent, Output, RotationEvent, Tracker};

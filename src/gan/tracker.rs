@@ -5,12 +5,16 @@
 //! ones it missed, and checks its own model of the cube against the full state
 //! the cube reports about once a second.
 //!
+//! Gyro samples go through an [`OrientationTracker`], so whole-cube rotations
+//! come out in the same stream, in order with the moves around them.
+//!
 //! It does no I/O: feed it decrypted packets, send the commands it asks for.
 
 use std::time::Duration;
 
 use super::packet::{self, Command, HardwareField, Packet};
 use crate::moves::Move;
+use crate::orientation::{Change, Orientation, OrientationTracker, Rotation};
 use crate::state::CubeState;
 
 /// How long moves may stay missing before the tracker gives up on recovering
@@ -34,6 +38,12 @@ pub enum CubeEvent {
     /// Moves were lost for good, or the cube disagreed with the tracked state.
     /// Tracking continues from `state`; the moves in between are unknown.
     Resynced { state: CubeState },
+    /// The whole cube was rotated (x, y, z), as judged from the gyro.
+    Rotation(RotationEvent),
+    /// Orientation tracking started, or was told to start over: the pose the
+    /// cube is in now counts as home (U up, F towards the solver).
+    OrientationHome,
+    /// A raw gyro sample. `Rotation` events are derived from these.
     Gyro {
         host: Duration,
         /// Orientation as (x, y, z, w).
@@ -42,6 +52,16 @@ pub enum CubeEvent {
     },
     Battery(u8),
     Hardware(HardwareField),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct RotationEvent {
+    pub rotation: Rotation,
+    /// When the gyro sample that settled it arrived: a little past the middle
+    /// of the rotation, to the nearest sample.
+    pub host: Duration,
+    /// How the cube sits after this rotation.
+    pub orientation: Orientation,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -64,6 +84,17 @@ pub struct MoveEvent {
     pub recovered: bool,
     /// Cube state after this move.
     pub state: CubeState,
+    /// How the cube was held when the move arrived. `mv` names the face by
+    /// its centre; this says where that face was for the solver.
+    pub orientation: Orientation,
+}
+
+impl MoveEvent {
+    /// The move as the solver would write it: the cube's F centre turned
+    /// while it is on top is a `U`.
+    pub fn seen(&self) -> Move {
+        self.orientation.seen_move(self.mv)
+    }
 }
 
 /// What handling a packet produced. Reuse one across calls and `clear` it.
@@ -90,6 +121,7 @@ struct Pending {
     host: Duration,
     cube_ms: Option<u32>,
     recovered: bool,
+    orientation: Orientation,
 }
 
 pub struct Tracker {
@@ -107,6 +139,7 @@ pub struct Tracker {
     last_move_at: Option<Duration>,
     missing_since: Option<Duration>,
     last_request: Option<(Command, Duration)>,
+    orientation: OrientationTracker,
 }
 
 impl Default for Tracker {
@@ -127,7 +160,19 @@ impl Tracker {
             last_move_at: None,
             missing_since: None,
             last_request: None,
+            orientation: OrientationTracker::new(),
         }
+    }
+
+    /// How the cube is being held, as far as the gyro can tell.
+    pub fn orientation(&self) -> Orientation {
+        self.orientation.orientation()
+    }
+
+    /// Declares that the cube is in its home pose right now: U up, F towards
+    /// the solver. See [`OrientationTracker::set_home`].
+    pub fn set_home(&mut self) {
+        self.orientation.set_home();
     }
 
     /// The tracked cube state, once the cube has reported one.
@@ -141,7 +186,8 @@ impl Tracker {
         packet::decode(msg, |packet| match packet {
             Packet::Move { mv, serial, cube_ms } => {
                 self.last_move_at = Some(now);
-                let pending = Pending { mv, serial, host: now, cube_ms: Some(cube_ms), recovered: false };
+                let orientation = self.orientation.orientation();
+                let pending = Pending { mv, serial, host: now, cube_ms: Some(cube_ms), recovered: false, orientation };
                 if !self.synced {
                     // Kept until the first state report says which of them it already includes.
                     if self.pending.len() < MAX_PENDING {
@@ -155,13 +201,24 @@ impl Tracker {
             Packet::HistoryMove { mv, serial } => {
                 // Only serials we know to be missing: replies are padded with junk.
                 if self.synced && self.ahead(serial) <= self.ahead(self.latest) {
+                    // How the cube was held when the lost move happened is not known either.
+                    let orientation = self.orientation.orientation();
                     recovered_any |=
-                        self.offer(Pending { mv, serial, host: now, cube_ms: None, recovered: true });
+                        self.offer(Pending { mv, serial, host: now, cube_ms: None, recovered: true, orientation });
                 }
             }
             Packet::Facelets { serial, state } => self.on_state(serial, state, now, out),
             Packet::Gyro { quaternion, velocity } => {
-                out.events.push(CubeEvent::Gyro { host: now, quaternion, velocity })
+                out.events.push(CubeEvent::Gyro { host: now, quaternion, velocity });
+                match self.orientation.update(quaternion, now) {
+                    Some(Change::Home) => out.events.push(CubeEvent::OrientationHome),
+                    Some(Change::Rotated(steps)) => {
+                        for (rotation, orientation) in steps.into_iter().flatten() {
+                            out.events.push(CubeEvent::Rotation(RotationEvent { rotation, host: now, orientation }));
+                        }
+                    }
+                    None => {}
+                }
             }
             Packet::Battery(level) => out.events.push(CubeEvent::Battery(level)),
             Packet::Hardware(field) => out.events.push(CubeEvent::Hardware(field)),
@@ -258,6 +315,7 @@ impl Tracker {
                 cube_ms: p.cube_ms,
                 recovered: p.recovered,
                 state: self.state,
+                orientation: p.orientation,
             }));
             next = next.wrapping_add(1);
         }

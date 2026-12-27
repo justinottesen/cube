@@ -88,6 +88,13 @@ fn tracked_state_agrees_with_the_cube_throughout() {
     assert_eq!(synced, 1);
     assert!(!replay.events.iter().any(|e| matches!(e, CubeEvent::Resynced { .. })));
 
+    // The cube was handled a little during the recording but never turned
+    // over, so no rotations, and every move reads the same either way.
+    assert!(!replay.events.iter().any(|e| matches!(e, CubeEvent::Rotation(_))));
+    let homes = replay.events.iter().filter(|e| matches!(e, CubeEvent::OrientationHome)).count();
+    assert_eq!(homes, 1);
+    assert!(replay.events.iter().all(|e| !matches!(e, CubeEvent::Move(m) if m.seen() != m.mv)));
+
     // Every state the cube reported is one the tracker passed through, and both end in the same place.
     let reported: Vec<&str> = replay.expected("FACELETS").iter().map(|e| e["facelets"].as_str().unwrap()).collect();
     let mut tracked = BTreeSet::new();
