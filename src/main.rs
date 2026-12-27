@@ -1,5 +1,5 @@
-//! The app: a window with a scramble, a solve timer, and the cube as it is
-//! turned and held.
+//! The app: a window with a scramble to follow, a solve timer, and the cube
+//! as it is turned and held.
 
 mod app;
 
@@ -18,6 +18,11 @@ smart cube: every turn, and how it is held. Turn a face to wake the cube.
   Space   hold until the timer turns green, let go to start; any key stops it
   N       another scramble
   H       set home: tells the cube it is held white on top, green towards you
+
+With a cube connected, the scramble shows how far along it the cube is and how
+to take back a wrong turn, and 15 seconds of inspection start by themselves
+when the scramble is done. Starting late, turning before the start, stopping
+before the cube is solved or turning it just after are recorded as +2 or DNF.
 
   --mac ADDRESS       decrypt with this address instead of the one the system reports
   --screenshot FILE   save a picture of the window eight seconds after start-up, then quit

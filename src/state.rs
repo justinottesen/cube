@@ -116,8 +116,37 @@ impl CubeState {
         }
     }
 
-    /// The state reached by performing `turn` on `self`.
-    fn then(&self, turn: &CubeState) -> CubeState {
+    /// Whether a single turn of one face, quarter or half, would solve it.
+    pub fn is_one_turn_from_solved(&self) -> bool {
+        Face::ALL.into_iter().any(|face| {
+            let mut state = *self;
+            (0..3).any(|_| {
+                state.apply(Move::new(face, false));
+                state.is_solved()
+            })
+        })
+    }
+
+    /// What undoes this state: the state a solved cube is in after the turns
+    /// that would solve this one.
+    pub fn inverse(&self) -> CubeState {
+        let mut inverse = Self::SOLVED;
+        for i in 0..8 {
+            let cubie = self.cp[i] as usize;
+            inverse.cp[cubie] = i as u8;
+            inverse.co[cubie] = (3 - self.co[i]) % 3;
+        }
+        for i in 0..12 {
+            let cubie = self.ep[i] as usize;
+            inverse.ep[cubie] = i as u8;
+            inverse.eo[cubie] = self.eo[i];
+        }
+        inverse
+    }
+
+    /// The state reached by performing on `self` the turns that take a
+    /// solved cube to `turn`.
+    pub fn then(&self, turn: &CubeState) -> CubeState {
         let mut next = *self;
         for i in 0..8 {
             let from = turn.cp[i] as usize;
@@ -191,6 +220,39 @@ mod tests {
             state.apply(Move::new(face, true));
             assert!(state.is_solved(), "{face:?} then its inverse");
         }
+    }
+
+    #[test]
+    fn states_combine_and_invert() {
+        let apply = |state: &mut CubeState, moves: &[(Face, bool)]| moves.iter().for_each(|&(face, prime)| state.apply(Move::new(face, prime)));
+        let first = [(Face::R, false), (Face::U, true), (Face::F, false), (Face::D, false), (Face::L, true)];
+        let second = [(Face::B, false), (Face::U, false), (Face::R, true), (Face::F, true)];
+        let (mut a, mut b, mut both) = (CubeState::SOLVED, CubeState::SOLVED, CubeState::SOLVED);
+        apply(&mut a, &first);
+        apply(&mut b, &second);
+        apply(&mut both, &first);
+        apply(&mut both, &second);
+        assert_eq!(a.then(&b), both);
+        assert_eq!(a.then(&a.inverse()), CubeState::SOLVED);
+        assert_eq!(a.inverse().then(&a), CubeState::SOLVED);
+        // What takes `a` to `both` is `b`.
+        assert_eq!(a.inverse().then(&both), b);
+        assert!(a.inverse().is_valid());
+    }
+
+    #[test]
+    fn one_turn_from_solved_is_recognised() {
+        let after = |moves: &[(Face, bool)]| {
+            let mut state = CubeState::SOLVED;
+            moves.iter().for_each(|&(face, prime)| state.apply(Move::new(face, prime)));
+            state
+        };
+        assert!(!CubeState::SOLVED.is_one_turn_from_solved());
+        assert!(after(&[(Face::B, true)]).is_one_turn_from_solved());
+        assert!(after(&[(Face::F, false), (Face::F, false)]).is_one_turn_from_solved());
+        assert!(!after(&[(Face::R, false), (Face::U, false)]).is_one_turn_from_solved());
+        // A slice turn off is two faces off.
+        assert!(!after(&[(Face::R, false), (Face::L, true)]).is_one_turn_from_solved());
     }
 
     #[test]

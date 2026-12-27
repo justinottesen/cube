@@ -111,6 +111,12 @@ impl Orientation {
         self.cube_face_at(Face::F)
     }
 
+    /// The rotations that bring a cube from home to sitting this way, in
+    /// order: none, one or two of them.
+    pub fn rotations(self) -> impl Iterator<Item = Rotation> {
+        GROUP[self.0 as usize].name.into_iter().flatten()
+    }
+
     fn cube_face_at(self, position: Face) -> Face {
         Face::ALL.into_iter().find(|&face| self.seen(face) == position).unwrap()
     }

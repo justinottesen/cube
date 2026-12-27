@@ -30,6 +30,12 @@ impl Turn {
     pub fn inverse(self) -> Self {
         Self::new(self.face, 4 - self.quarters)
     }
+
+    pub fn apply_to(self, state: &mut CubeState) {
+        for _ in 0..self.quarters {
+            state.apply(Move::new(self.face, false));
+        }
+    }
 }
 
 impl fmt::Display for Turn {
@@ -60,11 +66,27 @@ impl Scramble {
             };
             let scramble = solution.inverse();
             // Competition rules: a scramble must leave at least two turns to do.
-            if scramble.turns.len() >= 2 && !within_one_turn_of_solved(&scramble.state()) {
+            let state = scramble.state();
+            if scramble.turns.len() >= 2 && !state.is_solved() && !state.is_one_turn_from_solved() {
                 return scramble;
             }
         }
         panic!("the solver produced no usable scramble in 1000 attempts");
+    }
+
+    /// A short way from one state of the cube to another: no turns at all
+    /// if they are the same. `None` if the solver could not find one, which
+    /// for two states of a real cube it always can.
+    pub fn between(from: &CubeState, to: &CubeState) -> Option<Self> {
+        // The turns wanted, as the state they would leave a solved cube in.
+        let wanted = from.inverse().then(to);
+        if wanted.is_solved() {
+            return Some(Self { turns: Vec::new() });
+        }
+        // The solver finds the turns that solve a state, so hand it the
+        // state that those same turns would solve.
+        let route = Self::parse(&min2phase::solve(&wanted.inverse().facelets(), MAX_LENGTH))?;
+        (route.state() == wanted).then_some(route)
     }
 
     /// Reads turns such as `R U2 F'`, separated by spaces. `None` if anything else is in there.
@@ -92,11 +114,7 @@ impl Scramble {
     /// The state a solved cube is in after this scramble.
     pub fn state(&self) -> CubeState {
         let mut state = CubeState::SOLVED;
-        for turn in &self.turns {
-            for _ in 0..turn.quarters {
-                state.apply(Move::new(turn.face, false));
-            }
-        }
+        self.turns.iter().for_each(|turn| turn.apply_to(&mut state));
         state
     }
 }
@@ -108,17 +126,6 @@ impl fmt::Display for Scramble {
         }
         Ok(())
     }
-}
-
-fn within_one_turn_of_solved(state: &CubeState) -> bool {
-    state.is_solved()
-        || Face::ALL.into_iter().any(|face| {
-            let mut state = *state;
-            (0..3).any(|_| {
-                state.apply(Move::new(face, false));
-                state.is_solved()
-            })
-        })
 }
 
 #[cfg(test)]
@@ -161,7 +168,7 @@ mod tests {
             // No turn repeats the face before it; that would be one turn written as two.
             assert!(scramble.turns.windows(2).all(|pair| pair[0].face != pair[1].face), "{scramble}");
             assert!(scramble.state().is_valid());
-            assert!(!within_one_turn_of_solved(&scramble.state()));
+            assert!(!scramble.state().is_solved() && !scramble.state().is_one_turn_from_solved());
             // The solver agrees about where the scramble leads, and can get back.
             let theirs = min2phase::from_moves(&scramble.to_string()).unwrap();
             assert_eq!(scramble.state().facelets(), theirs);
@@ -171,10 +178,20 @@ mod tests {
     }
 
     #[test]
-    fn states_a_turn_from_solved_are_recognised() {
-        assert!(within_one_turn_of_solved(&CubeState::SOLVED));
-        assert!(within_one_turn_of_solved(&Scramble::parse("F2").unwrap().state()));
-        assert!(within_one_turn_of_solved(&Scramble::parse("B'").unwrap().state()));
-        assert!(!within_one_turn_of_solved(&Scramble::parse("R U").unwrap().state()));
+    fn a_route_leads_from_any_state_to_any_other() {
+        for _ in 0..20 {
+            let (from, to) = (Scramble::random().state(), Scramble::random().state());
+            let route = Scramble::between(&from, &to).unwrap();
+            let mut state = from;
+            route.turns.iter().for_each(|turn| turn.apply_to(&mut state));
+            assert_eq!(state, to);
+            assert!(route.turns.len() <= MAX_LENGTH as usize);
+        }
+        let somewhere = Scramble::random().state();
+        assert_eq!(Scramble::between(&somewhere, &somewhere).unwrap().turns, []);
+        // Next door is one turn away, not twenty.
+        let mut next_door = somewhere;
+        Turn::new(Face::F, 2).apply_to(&mut next_door);
+        assert_eq!(Scramble::between(&somewhere, &next_door).unwrap().to_string(), "F2");
     }
 }

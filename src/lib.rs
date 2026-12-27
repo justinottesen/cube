@@ -3,10 +3,14 @@
 
 pub mod ble;
 pub mod gan;
+pub mod guide;
 pub mod moves;
 pub mod orientation;
+pub mod penalty;
 pub mod render;
 pub mod scramble;
+pub mod session;
+pub mod solution;
 pub mod state;
 pub mod timer;
 

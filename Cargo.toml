@@ -19,3 +19,9 @@ uuid = "1.30.0"
 [dev-dependencies]
 pollster = "1.0.3"
 serde_json = "1.0.157"
+
+# The solver is slow unoptimised, and with debug assertions on it prints a
+# line to the terminal for every scramble it finds.
+[profile.dev.package.min2phase]
+opt-level = 3
+debug-assertions = false

@@ -18,6 +18,16 @@ impl Face {
     pub fn letter(self) -> char {
         b"URFDLB"[self as usize] as char
     }
+
+    pub fn opposite(self) -> Face {
+        Face::ALL[(self as usize + 3) % 6]
+    }
+
+    /// Whether the two turn about the same axis: the same face or opposite
+    /// ones. Turns of such faces can be made in either order.
+    pub fn same_axis(self, other: Face) -> bool {
+        self == other || self.opposite() == other
+    }
 }
 
 /// A quarter turn of one face. Smart cubes report nothing coarser: a half turn
