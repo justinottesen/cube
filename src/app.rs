@@ -1,4 +1,5 @@
-//! The window: connection status, the 3D cube, and the moves made so far.
+//! The window: connection status, the scramble, the timer, the 3D cube, and
+//! the moves made so far.
 
 use std::collections::VecDeque;
 use std::path::PathBuf;
@@ -12,7 +13,9 @@ use cube::gan::CubeEvent;
 use cube::moves::Move;
 use cube::render::scene::pose_to_quat;
 use cube::render::{CubeRenderer, Scene};
+use cube::scramble::Scramble;
 use cube::state::CubeState;
+use cube::timer::{Phase, Timer, format_time};
 use eframe::egui_wgpu::{self, wgpu};
 use eframe::egui;
 use tokio::sync::mpsc as async_mpsc;
@@ -31,6 +34,16 @@ const POSE_SMOOTHING: f32 = 0.05;
 const SCREENSHOT_AFTER: Duration = Duration::from_secs(8);
 /// Moves and rotations kept for the strip along the bottom.
 const HISTORY: usize = 400;
+/// Time between frames while something on screen is changing. The window is
+/// not held to the monitor's refresh, so that key presses are read the moment
+/// they arrive; this stops it drawing thousands of frames a second instead.
+const FRAME_TIME: Duration = Duration::from_millis(8);
+/// Scrambles kept ready, so the next one appears the instant a solve ends.
+const SCRAMBLES_READY: usize = 2;
+
+const GREEN: egui::Color32 = egui::Color32::from_rgb(60, 190, 90);
+const AMBER: egui::Color32 = egui::Color32::from_rgb(230, 170, 40);
+const RED: egui::Color32 = egui::Color32::from_rgb(220, 70, 60);
 
 /// The cube as drawn, which trails the real one by the turns still animating.
 struct Display {
@@ -144,6 +157,27 @@ impl Link {
     }
 }
 
+/// Starts the thread that works out scrambles ahead of time. It stops when
+/// the window, holding the other end, goes away.
+fn scramble_supply(context: egui::Context) -> mpsc::Receiver<Scramble> {
+    let (sender, scrambles) = mpsc::sync_channel(SCRAMBLES_READY);
+    std::thread::Builder::new()
+        .name("scrambles".into())
+        .spawn(move || {
+            while sender.send(Scramble::random()).is_ok() {
+                context.request_repaint();
+            }
+        })
+        .expect("could not start the scramble thread");
+    scrambles
+}
+
+/// One timed solve. Kept only while the window is open, for now.
+struct Solve {
+    time: Duration,
+    scramble: Option<Scramble>,
+}
+
 pub struct App {
     link: Link,
     status: Status,
@@ -153,6 +187,12 @@ pub struct App {
     /// Moves and rotations as the solver would write them, oldest first.
     history: VecDeque<String>,
     solved: bool,
+
+    timer: Timer,
+    scrambles: mpsc::Receiver<Scramble>,
+    /// The scramble on screen. `None` for a moment at start-up, until the first is ready.
+    scramble: Option<Scramble>,
+    solves: Vec<Solve>,
 
     gpu: egui_wgpu::RenderState,
     renderer: CubeRenderer,
@@ -176,6 +216,10 @@ impl App {
             display: Display::new(),
             history: VecDeque::new(),
             solved: true,
+            timer: Timer::new(),
+            scrambles: scramble_supply(context.egui_ctx.clone()),
+            scramble: None,
+            solves: Vec::new(),
             renderer: CubeRenderer::new(&gpu.device),
             gpu,
             texture: None,
@@ -243,13 +287,57 @@ impl App {
         self.link.controls.send(Control::SetHome).ok();
     }
 
-    fn status_bar(&mut self, ui: &mut egui::Ui) {
+    /// Reads the keyboard. Runs first thing each frame, so that the times
+    /// taken here are as close as possible to when the keys really moved.
+    fn handle_keys(&mut self, ui: &egui::Ui, now: Instant) {
+        // Nothing here takes typed text, and a button holding the keyboard
+        // focus would be pressed by Space, the timer's key.
+        ui.ctx().memory_mut(|memory| {
+            if let Some(widget) = memory.focused() {
+                memory.surrender_focus(widget);
+            }
+        });
+        let (events, focused) = ui.input(|input| (input.events.clone(), input.focused));
+        for event in events {
+            match event {
+                egui::Event::Key { key, pressed: true, repeat: false, .. } => self.key_down(key, now),
+                egui::Event::Key { key: egui::Key::Space, pressed: false, .. } => {
+                    if self.timer.start_key_up(now) {
+                        // From here on the strip holds the solve, not the scrambling.
+                        self.history.clear();
+                    }
+                }
+                egui::Event::WindowFocused(false) => self.timer.cancel_hold(),
+                _ => {}
+            }
+        }
+        if !focused {
+            // The release of a held key would go to some other window.
+            self.timer.cancel_hold();
+        }
+    }
+
+    fn key_down(&mut self, key: egui::Key, now: Instant) {
+        let idle = self.timer.phase(now) == Phase::Idle;
+        if let Some(time) = self.timer.key_down(key == egui::Key::Space, now) {
+            self.solves.push(Solve { time, scramble: self.scramble.take() });
+            return;
+        }
+        match key {
+            egui::Key::Escape => self.timer.cancel_hold(),
+            egui::Key::H if idle => self.set_home(),
+            egui::Key::N if idle => self.scramble = None,
+            _ => {}
+        }
+    }
+
+    fn status_bar(&mut self, ui: &mut egui::Ui, idle: bool) {
         ui.horizontal(|ui| {
             let (colour, text) = match &self.status {
-                Status::Searching => (egui::Color32::from_rgb(230, 170, 40), "Looking for a cube - turn a face to wake it".to_owned()),
-                Status::Connecting(name) => (egui::Color32::from_rgb(230, 170, 40), format!("Connecting to {name}")),
-                Status::Connected(name) => (egui::Color32::from_rgb(60, 190, 90), format!("Connected to {name}")),
-                Status::Failed(error) => (egui::Color32::from_rgb(220, 70, 60), error.clone()),
+                Status::Searching => (AMBER, "Looking for a cube - turn a face to wake it".to_owned()),
+                Status::Connecting(name) => (AMBER, format!("Connecting to {name}")),
+                Status::Connected(name) => (GREEN, format!("Connected to {name}")),
+                Status::Failed(error) => (RED, error.clone()),
             };
             let (dot, _) = ui.allocate_exact_size(egui::vec2(10.0, 10.0), egui::Sense::hover());
             ui.painter().circle_filled(dot.center(), 5.0, colour);
@@ -261,20 +349,78 @@ impl App {
                 ui.weak(format!("(last attempt: {error})"));
             }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                let button = ui.add_enabled(matches!(self.status, Status::Connected(_)), egui::Button::new("Set home"));
-                let hint = "Hold the cube white on top and green towards you, then press this (or Space). \
+                let connected = matches!(self.status, Status::Connected(_));
+                let button = ui.add_enabled(connected && idle, egui::Button::new("Set home"));
+                let hint = "Hold the cube white on top and green towards you, then press this (or H). \
                             The cube cannot tell where you are sitting, so this is how it learns which side is the front.";
                 if button.on_hover_text(hint).on_disabled_hover_text(hint).clicked() {
                     self.set_home();
                 }
+                let button = ui.add_enabled(idle && self.scramble.is_some(), egui::Button::new("New scramble"));
+                if button.on_hover_text("Skip this scramble and show another (or N).").clicked() {
+                    self.scramble = None;
+                }
             });
+        });
+    }
+
+    fn scramble_panel(&mut self, ui: &mut egui::Ui) {
+        ui.vertical_centered(|ui| match &self.scramble {
+            Some(scramble) => {
+                ui.label(egui::RichText::new(scramble.to_string()).monospace().size(21.0).strong());
+            }
+            None => {
+                ui.label(egui::RichText::new("Scrambling...").monospace().size(21.0).weak());
+            }
+        });
+    }
+
+    fn timer_display(&mut self, ui: &mut egui::Ui, now: Instant) {
+        let phase = self.timer.phase(now);
+        let colour = match phase {
+            Phase::Holding => RED,
+            Phase::Armed => GREEN,
+            Phase::Idle | Phase::Running => ui.visuals().strong_text_color(),
+        };
+        let hint = match phase {
+            Phase::Idle => "Hold Space, then let go to start",
+            Phase::Holding => "Keep holding",
+            Phase::Armed => "Let go to start",
+            Phase::Running => "Any key stops",
+        };
+        ui.vertical_centered(|ui| {
+            ui.add_space(6.0);
+            ui.label(egui::RichText::new(format_time(self.timer.shown(now))).monospace().size(84.0).color(colour));
+            ui.weak(hint);
+        });
+    }
+
+    fn times_list(&mut self, ui: &mut egui::Ui) {
+        ui.add_space(4.0);
+        ui.horizontal(|ui| {
+            ui.strong("Times");
+            ui.weak(match self.solves.len() {
+                0 => "none yet".to_owned(),
+                count => format!("({count})"),
+            });
+        });
+        ui.separator();
+        egui::ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
+            // Newest first.
+            for (index, solve) in self.solves.iter().enumerate().rev() {
+                let line = format!("{:>3}. {:>8}", index + 1, format_time(solve.time));
+                let label = ui.label(egui::RichText::new(line).monospace());
+                if let Some(scramble) = &solve.scramble {
+                    label.on_hover_text(scramble.to_string());
+                }
+            }
         });
     }
 
     fn history_strip(&mut self, ui: &mut egui::Ui) {
         ui.horizontal(|ui| {
             if self.solved {
-                ui.colored_label(egui::Color32::from_rgb(60, 190, 90), "Solved");
+                ui.colored_label(GREEN, "Solved");
             } else {
                 ui.weak("Scrambled");
             }
@@ -341,7 +487,7 @@ impl App {
                 waker.request_repaint();
             })));
         }
-        context.request_repaint();
+        context.request_repaint_after(Duration::from_millis(50));
     }
 }
 
@@ -351,26 +497,41 @@ impl eframe::App for App {
             self.handle(event);
         }
         let now = Instant::now();
+        self.handle_keys(ui, now);
+        if self.scramble.is_none() {
+            self.scramble = self.scrambles.try_recv().ok();
+        }
+
         let elapsed = now.duration_since(self.last_frame).as_secs_f32().min(0.1);
         self.last_frame = now;
-        if self.display.advance(elapsed) {
-            ui.ctx().request_repaint();
-        }
-        if ui.input(|input| input.key_pressed(egui::Key::Space)) {
-            self.set_home();
+        let phase = self.timer.phase(now);
+        if self.display.advance(elapsed) || phase == Phase::Running {
+            ui.ctx().request_repaint_after(FRAME_TIME);
+        } else if let Some(arms_at) = self.timer.arms_at(now) {
+            // Nothing else will wake the window to turn the timer green.
+            ui.ctx().request_repaint_after(arms_at.saturating_duration_since(now));
         }
 
         egui::Panel::top("status").show(ui, |ui| {
             ui.add_space(4.0);
-            self.status_bar(ui);
+            self.status_bar(ui, phase == Phase::Idle);
             ui.add_space(4.0);
         });
+        egui::Panel::top("scramble").show(ui, |ui| {
+            ui.add_space(10.0);
+            self.scramble_panel(ui);
+            ui.add_space(10.0);
+        });
+        egui::Panel::right("times").resizable(false).exact_size(130.0).show(ui, |ui| self.times_list(ui));
         egui::Panel::bottom("history").show(ui, |ui| {
             ui.add_space(6.0);
             self.history_strip(ui);
             ui.add_space(6.0);
         });
-        egui::CentralPanel::default().show(ui, |ui| self.cube_view(ui));
+        egui::CentralPanel::default().show(ui, |ui| {
+            self.timer_display(ui, now);
+            self.cube_view(ui);
+        });
 
         self.take_screenshot(&ui.ctx().clone());
     }

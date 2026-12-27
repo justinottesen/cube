@@ -1,4 +1,5 @@
-//! The app: a window showing the cube as it is turned and held.
+//! The app: a window with a scramble, a solve timer, and the cube as it is
+//! turned and held.
 
 mod app;
 
@@ -11,8 +12,12 @@ use eframe::egui;
 const USAGE: &str = "\
 Usage: cube [--mac AA:BB:CC:DD:EE:FF] [--screenshot FILE.png]
 
-Opens a window that mirrors a GAN smart cube: every turn, and how it is held.
-Turn a face to wake the cube.
+Opens a window with a scramble, a timer, and a picture that mirrors a GAN
+smart cube: every turn, and how it is held. Turn a face to wake the cube.
+
+  Space   hold until the timer turns green, let go to start; any key stops it
+  N       another scramble
+  H       set home: tells the cube it is held white on top, green towards you
 
   --mac ADDRESS       decrypt with this address instead of the one the system reports
   --screenshot FILE   save a picture of the window eight seconds after start-up, then quit
@@ -48,14 +53,18 @@ fn main() -> ExitCode {
             return ExitCode::from(2);
         }
     };
-    let window = eframe::NativeOptions {
+    let mut window = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title("Cube")
             .with_app_id("cube")
             .with_inner_size([900.0, 720.0])
-            .with_min_inner_size([360.0, 320.0]),
+            .with_min_inner_size([480.0, 420.0]),
         ..Default::default()
     };
+    // Do not wait for the monitor before starting each frame: a key press is
+    // timed when its frame starts, and waiting would add up to a whole refresh
+    // (17 ms at 60 Hz) to both ends of every solve. The app paces itself.
+    window.wgpu_options.surface.present_mode = eframe::egui_wgpu::wgpu::PresentMode::AutoNoVsync;
     match eframe::run_native("Cube", window, Box::new(move |context| Ok(Box::new(app::App::new(context, options)?)))) {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
