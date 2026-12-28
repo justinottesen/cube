@@ -1,5 +1,5 @@
-//! The app: a window with a scramble to follow, a solve timer, and the cube
-//! as it is turned and held.
+//! The app: a window with a scramble to follow, a solve timer, the cube as
+//! it is turned and held, and the solves so far, each with a replay.
 
 mod app;
 
@@ -18,6 +18,14 @@ smart cube: every turn, and how it is held. Turn a face to wake the cube.
   Space   hold until the timer turns green, let go to start; any key stops it
   N       another scramble
   H       set home: tells the cube it is held white on top, green towards you
+
+Click a time in the list to look into that solve: its scramble, solution and
+analysis open on the right, and the cube in the middle replays it. Click a
+stage or a turn there, or the bar under the cube, to go to that moment.
+
+  Left, Right   one step back, one step on
+  Home          back to the start of the replay
+  Escape        back to the timer; so does starting the next solve
 
 With a cube connected, the scramble shows how far along it the cube is and how
 to take back a wrong turn, and 15 seconds of inspection start by themselves
@@ -70,8 +78,8 @@ fn main() -> ExitCode {
         viewport: egui::ViewportBuilder::default()
             .with_title("Cube")
             .with_app_id("cube")
-            .with_inner_size([1040.0, 720.0])
-            .with_min_inner_size([480.0, 420.0]),
+            .with_inner_size([1280.0, 780.0])
+            .with_min_inner_size([640.0, 480.0]),
         ..Default::default()
     };
     // Do not wait for the monitor before starting each frame: a key press is

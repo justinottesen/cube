@@ -7,21 +7,49 @@ use glam::camera::rh as camera;
 use glam::{Mat4, Quat, Vec3};
 
 use crate::moves::{Face, Move};
+use crate::solution::{Layers, Step};
 use crate::state::CubeState;
 
 /// What to draw.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Scene {
-    pub state: CubeState,
-    /// A turn in progress, starting from `state`, and how far along it is (0 to 1).
-    pub turning: Option<(Move, f32)>,
+    /// The colour of each sticker, in facelet-string order, named after the
+    /// face it starts on.
+    pub stickers: [Face; 54],
+    /// A turn in progress, starting from `stickers`.
+    pub turning: Option<Turning>,
     /// How the cube is held, as given by `OrientationTracker::pose`.
     pub pose: [f32; 4],
 }
 
+/// Part of the cube caught partway through a turn.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Turning {
+    pub layers: Layers,
+    /// The face the turn is named after: clockwise is as seen looking at it.
+    pub face: Face,
+    /// How far it goes in all, in clockwise quarter turns: -1 for one the other way.
+    pub quarters: i8,
+    /// How far along it is, 0 to 1.
+    pub progress: f32,
+}
+
+impl Turning {
+    /// A quarter turn of one face, as a cube reports it.
+    pub fn of_move(mv: Move, progress: f32) -> Self {
+        Self { layers: Layers::Face, face: mv.face, quarters: if mv.prime { -1 } else { 1 }, progress }
+    }
+
+    /// A step of a written solution: any layers, and half turns too.
+    pub fn of_step(step: Step, progress: f32) -> Self {
+        let quarters = if step.quarters % 4 == 3 { -1 } else { (step.quarters % 4) as i8 };
+        Self { layers: step.layers, face: step.face, quarters, progress }
+    }
+}
+
 impl Scene {
     pub fn at_home(state: CubeState) -> Self {
-        Self { state, turning: None, pose: [0.0, 0.0, 0.0, 1.0] }
+        Self { stickers: state.stickers(), turning: None, pose: [0.0, 0.0, 0.0, 1.0] }
     }
 }
 
@@ -101,23 +129,33 @@ fn color(face: Face) -> [f32; 4] {
 /// The triangles for `scene`, before the whole-cube pose is applied (that is
 /// [`model_matrix`]'s job). Always [`VERTEX_COUNT`] vertices.
 pub fn vertices(scene: &Scene) -> Vec<Vertex> {
-    let stickers = scene.state.stickers();
+    let stickers = &scene.stickers;
     let sticker_on = |cubie: Vec3, face: Face| {
         (0..54).find(|&i| sticker_slot(i) == (cubie, face)).map(|i| color(stickers[i]))
     };
-    let turn = scene.turning.map(|(mv, progress)| {
-        let axis = normal(mv.face);
+    let turn = scene.turning.map(|turning| {
+        let axis = normal(turning.face);
         // Clockwise, seen from outside the face, is a negative angle about its normal.
-        let quarter = if mv.prime { 1.0 } else { -1.0 } * std::f32::consts::FRAC_PI_2;
-        (axis, Quat::from_axis_angle(axis, quarter * progress.clamp(0.0, 1.0)))
+        let whole = -f32::from(turning.quarters) * std::f32::consts::FRAC_PI_2;
+        (axis, turning.layers, Quat::from_axis_angle(axis, whole * turning.progress.clamp(0.0, 1.0)))
     });
 
     let mut out = Vec::with_capacity(VERTEX_COUNT);
     for index in 0..27 {
         let cubie = Vec3::new((index % 3) as f32 - 1.0, (index / 3 % 3) as f32 - 1.0, (index / 9) as f32 - 1.0);
         let rotation = match turn {
-            Some((axis, rotation)) if cubie.dot(axis) > 0.5 => rotation,
-            _ => Quat::IDENTITY,
+            // How far towards the turning face the cubie is: 1 in its layer.
+            Some((axis, layers, rotation)) => {
+                let depth = cubie.dot(axis);
+                let turns = match layers {
+                    Layers::Face => depth > 0.5,
+                    Layers::Wide => depth > -0.5,
+                    Layers::Slice => depth.abs() < 0.5,
+                    Layers::Whole => true,
+                };
+                if turns { rotation } else { Quat::IDENTITY }
+            }
+            None => Quat::IDENTITY,
         };
         for face in Face::ALL {
             let (outward, (a, b)) = (normal(face), tangents(face));
@@ -227,7 +265,7 @@ mod tests {
         let mut state = CubeState::SOLVED;
         for mv in [Move::new(Face::R, false), U, Move::new(Face::F, true), Move::new(Face::L, false), Move::new(Face::D, true), Move::new(Face::B, false)] {
             // The old state with the layer turned all the way...
-            let turned = visible(&Scene { turning: Some((mv, 1.0)), ..Scene::at_home(state) });
+            let turned = visible(&Scene { turning: Some(Turning::of_move(mv, 1.0)), ..Scene::at_home(state) });
             // ...must look the same as the new state standing still.
             state.apply(mv);
             let after = visible(&Scene::at_home(state));
@@ -242,9 +280,39 @@ mod tests {
     }
 
     #[test]
+    fn a_finished_step_of_any_kind_lands_exactly_on_the_next_arrangement() {
+        use crate::stickers::Stickers;
+        use std::time::Duration;
+
+        // A cube that is not solved, so that no two faces look alike.
+        let mut cube = Stickers::solved();
+        for (face, quarters) in [(Face::R, 1), (Face::U, 2), (Face::F, 3), (Face::L, 1), (Face::D, 3), (Face::B, 2), (Face::U, 1)] {
+            cube.apply(Step::new(Layers::Face, face, quarters, Duration::ZERO));
+        }
+        let at_home = |cube: &Stickers| Scene { stickers: cube.colours(), turning: None, pose: [0.0, 0.0, 0.0, 1.0] };
+        for layers in [Layers::Face, Layers::Wide, Layers::Slice, Layers::Whole] {
+            for face in Face::ALL {
+                for quarters in 1..=3 {
+                    let step = Step::new(layers, face, quarters, Duration::ZERO);
+                    let turned = visible(&Scene { turning: Some(Turning::of_step(step, 1.0)), ..at_home(&cube) });
+                    let mut next = cube.clone();
+                    next.apply(step);
+                    let after = visible(&at_home(&next));
+                    for ((side, mut turned), (_, mut after)) in turned.into_iter().zip(after) {
+                        let key = |c: &[f32; 4]| c.map(f32::to_bits);
+                        turned.sort_by_key(key);
+                        after.sort_by_key(key);
+                        assert_eq!(turned, after, "{step} on side {side:?}");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
     fn a_clockwise_u_turn_carries_the_front_row_to_the_left() {
         // Halfway through U, the top layer's front-right corner has swung towards the viewer's left.
-        let scene = Scene { turning: Some((U, 1.0)), ..Scene::at_home(CubeState::SOLVED) };
+        let scene = Scene { turning: Some(Turning::of_move(U, 1.0)), ..Scene::at_home(CubeState::SOLVED) };
         let green = color(Face::F);
         let moved: Vec<Vec3> = vertices(&scene)
             .chunks(4)

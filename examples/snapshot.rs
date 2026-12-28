@@ -4,6 +4,7 @@
 use std::path::Path;
 
 use cube::moves::{Face, Move};
+use cube::render::scene::Turning;
 use cube::render::{CubeRenderer, Scene};
 use cube::state::CubeState;
 use eframe::wgpu;
@@ -29,8 +30,8 @@ fn main() {
     let half = std::f32::consts::FRAC_PI_4;
     let scenes = [
         ("solved", Scene::at_home(CubeState::SOLVED)),
-        ("after_r", Scene { turning: Some((turn(Face::R, false), 1.0)), ..Scene::at_home(CubeState::SOLVED) }),
-        ("mid_u", Scene { turning: Some((turn(Face::U, false), 0.4)), ..Scene::at_home(CubeState::SOLVED) }),
+        ("after_r", Scene { turning: Some(Turning::of_move(turn(Face::R, false), 1.0)), ..Scene::at_home(CubeState::SOLVED) }),
+        ("mid_u", Scene { turning: Some(Turning::of_move(turn(Face::U, false), 0.4)), ..Scene::at_home(CubeState::SOLVED) }),
         ("scrambled", Scene::at_home(scrambled)),
         // The tracker's x rotation: the front face comes up on top.
         ("rotated_x", Scene { pose: [-half.sin(), 0.0, 0.0, half.cos()], ..Scene::at_home(CubeState::SOLVED) }),

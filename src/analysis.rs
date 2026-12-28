@@ -68,6 +68,8 @@ pub struct Phase {
     /// Since the start of the solve.
     pub start: Duration,
     pub end: Duration,
+    /// Where in the solution its steps begin.
+    pub first: usize,
     /// Every step made during it, its parts' included.
     pub steps: Vec<Step>,
     /// The smaller stages it was done in, if it can be told apart into any.
@@ -100,7 +102,7 @@ pub fn colour_name(face: Face) -> &'static str {
 /// Reads a solve. Never fails: what cannot be read is [`Method::Unknown`],
 /// with the reason.
 pub fn analyse(solve: &Solve) -> Analysis {
-    match start_of(solve) {
+    match start(solve) {
         Ok(start) => read(&start, &solve.solution, solve.time),
         Err(why) => unknown(why),
     }
@@ -120,9 +122,9 @@ fn unknown(why: &str) -> Analysis {
     Analysis { method: Method::Unknown, note: why.to_owned(), phases: Vec::new() }
 }
 
-/// How the cube looked in the solver's hands when the timer started, before
-/// the rotations the solution opens with.
-fn start_of(solve: &Solve) -> Result<Stickers, &'static str> {
+/// How the cube looked when the timer started, before the rotations the
+/// solution opens with: as scrambled. Or why that cannot be told.
+pub fn start(solve: &Solve) -> Result<Stickers, &'static str> {
     if solve.solution.is_empty() {
         return Err("No moves were recorded.");
     }
@@ -192,6 +194,7 @@ impl<'a> Timeline<'a> {
             status: Status::Done,
             start: self.ends[from],
             end: self.ends[to],
+            first: from,
             steps: self.steps[from..to].to_vec(),
             parts: Vec::new(),
         }

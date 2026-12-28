@@ -10,6 +10,7 @@ pub mod moves;
 pub mod orientation;
 pub mod penalty;
 pub mod render;
+pub mod replay;
 pub mod scramble;
 pub mod session;
 pub mod solution;

@@ -19,8 +19,10 @@ use crate::state::CubeState;
 use crate::timer::{Phase, Timer};
 
 /// For this long after the timer stops, the cube is still watched: a turn
-/// now means it was not at rest, solved, when the timer stopped.
-pub const WATCH_AFTER_STOP: Duration = Duration::from_secs(1);
+/// now means it was not at rest, solved, when the timer stopped. No longer
+/// than a turn already under way takes to land: after that, a turn is the
+/// next scramble being started.
+pub const WATCH_AFTER_STOP: Duration = Duration::from_millis(300);
 /// A turn reported this soon after the stop was made before it. The report
 /// takes time to arrive, and a hand cannot get from the cube to the keyboard
 /// any faster.
@@ -606,7 +608,7 @@ mod tests {
         let mut desk = Desk::new();
         desk.turn(SCRAMBLE).start().turn(SOLUTION).wait(150).stop();
         assert_eq!(desk.last().problems, []);
-        desk.wait(200).turn("U");
+        desk.wait(50).turn("U");
         assert_eq!(desk.last().problems, [Problem::TurnedAfterStop { one_turn_off: true }]);
         assert_eq!(desk.last().outcome().to_string(), "2.95+");
         assert_eq!(solution::notation(&desk.last().solution), SOLUTION, "the solution itself is as it was");
@@ -621,7 +623,8 @@ mod tests {
         let mut desk = Desk::new();
         desk.turn(SCRAMBLE).start().turn(SOLUTION).wait(150).stop();
         desk.session.give_scramble(Scramble::parse("U R2 F").unwrap(), desk.now);
-        desk.wait(1500).turn("U R2");
+        // The first of them 350 ms after the stop: hands straight back on the cube.
+        desk.wait(250).turn("U R2");
         assert_eq!(desk.last().problems, []);
         assert!(desk.last().after_stop.is_empty());
         assert!(!desk.session.guide().unwrap().is_complete());

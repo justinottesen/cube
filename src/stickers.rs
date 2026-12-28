@@ -106,6 +106,11 @@ impl Stickers {
         Self(std::array::from_fn(|index| centres[index / 9]))
     }
 
+    /// Every sticker's colour, in the order of [`CubeState::stickers`].
+    pub fn colours(&self) -> [Face; 54] {
+        self.0
+    }
+
     /// The colour of the sticker of the piece at `place` that shows on `side`.
     pub fn at(&self, place: Place, side: Face) -> Face {
         self.0[index(place, side)]
