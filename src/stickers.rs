@@ -111,6 +111,11 @@ impl Stickers {
         self.0
     }
 
+    /// The same cube with every colour called by another name.
+    pub fn recoloured(&self, name: impl Fn(Face) -> Face) -> Self {
+        Self(self.0.map(name))
+    }
+
     /// The colour of the sticker of the piece at `place` that shows on `side`.
     pub fn at(&self, place: Place, side: Face) -> Face {
         self.0[index(place, side)]

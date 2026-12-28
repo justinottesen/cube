@@ -1,6 +1,7 @@
 //! The app: a window with a scramble to follow, a solve timer, the cube as
 //! it is turned and held, and the solves so far, each with a replay.
 
+mod algorithms;
 mod app;
 
 use std::path::PathBuf;

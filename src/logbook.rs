@@ -9,10 +9,12 @@ use std::path::PathBuf;
 use std::time::SystemTime;
 
 use crate::Error;
+use crate::analysis::{Met, READING};
+use crate::cases::{Case, Set};
 use crate::penalty::Outcome;
 use crate::session::{Session, Solve, Unsaved};
 use crate::stats::Stats;
-use crate::store::{Store, StoredSession};
+use crate::store::{CaseTotals, Occurrence, Store, StoredSession};
 
 pub struct Logbook {
     /// The timer, the scramble, and the solves of the session on show.
@@ -61,6 +63,7 @@ impl Logbook {
             Ok((store, sessions, current)) => {
                 (book.store, book.sessions) = (Some(store), sessions);
                 book.show_session(current);
+                book.catch_up();
             }
             Err(error) => book.error = Some(format!("{}: {error}", path.display())),
         }
@@ -101,6 +104,27 @@ impl Logbook {
                 None
             }
         }
+    }
+
+    /// Reads the stored solves that are not kept as read: all of them the
+    /// first time, and again whenever solves have come to be read differently.
+    fn catch_up(&mut self) {
+        let Some(unread) = self.stored(|store, _| store.unread(READING)).filter(|unread| !unread.is_empty()) else {
+            return;
+        };
+        let read: Vec<(i64, Vec<Met>)> = unread.into_iter().map(|(id, record)| (id, Solve::restored(record).analysis().met())).collect();
+        self.stored(|store, _| store.keep_readings(READING, &read));
+    }
+
+    /// The figures for every case met in any session. Empty without a file.
+    pub fn case_totals(&mut self) -> Vec<CaseTotals> {
+        self.stored(|store, _| store.case_totals()).unwrap_or_default()
+    }
+
+    /// The times a case was met in any session, or with `None` the times
+    /// its stage was skipped: the latest first, `most` at most.
+    pub fn occurrences(&mut self, set: Set, case: Option<Case>, most: usize) -> Vec<Occurrence> {
+        self.stored(|store, _| store.occurrences(set, case, most)).unwrap_or_default()
     }
 
     /// Puts one of the stored sessions on show. Returns whether it did: not
@@ -149,19 +173,20 @@ impl Logbook {
             return;
         };
         self.refresh_stats();
-        let Some(record) = self.session.solves().last().map(Solve::record) else {
+        let Some((record, met)) = self.session.solves().last().map(|solve| (solve.record(), solve.analysis().met())) else {
             return;
         };
-        match change {
+        let id = match change {
             Unsaved::Added => {
                 let id = self.stored(|store, session| store.add_solve(session, &record));
                 self.solve_ids.push(id);
+                id
             }
-            Unsaved::Altered => {
-                if let Some(&Some(id)) = self.solve_ids.last() {
-                    self.stored(|store, _| store.update_solve(id, &record));
-                }
-            }
+            Unsaved::Altered => self.solve_ids.last().copied().flatten().filter(|&id| self.stored(|store, _| store.update_solve(id, &record)).is_some()),
+        };
+        // With the solve, the cases it met, to be looked up by.
+        if let Some(id) = id {
+            self.stored(|store, _| store.keep_readings(READING, &[(id, met)]));
         }
     }
 

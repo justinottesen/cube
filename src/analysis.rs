@@ -17,7 +17,7 @@
 use std::cmp::Reverse;
 use std::time::Duration;
 
-use crate::cases::{self, Case};
+use crate::cases::{self, Case, Set};
 use crate::moves::Face;
 use crate::penalty::Problem;
 use crate::session::{LATE_ARRIVAL, Solve};
@@ -48,6 +48,70 @@ pub struct Analysis {
     pub note: String,
     /// The stages, in order, covering the solve from start to stop.
     pub phases: Vec<Phase>,
+}
+
+/// Which way of reading solves this is. Raised whenever a solve may read
+/// differently than it did, so that what is kept of earlier readings is
+/// made again.
+pub const READING: i64 = 1;
+
+/// One time a stage whose cases have names came up in a solve and was dealt
+/// with: what is kept of a solve for looking things up by case.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Met {
+    pub set: Set,
+    /// `None` if there was nothing to do: a skip.
+    pub case: Option<Case>,
+    pub how: How,
+    /// Since the start of the solve.
+    pub start: Duration,
+    pub time: Duration,
+    pub turns: usize,
+    /// As written in the solution.
+    pub moves: String,
+}
+
+/// How a case was dealt with.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum How {
+    /// In one go.
+    OneLook,
+    /// In two looks. The second has a [`Met`] of its own, after this one.
+    TwoLooks,
+    /// It was what the first of two looks left.
+    SecondLook,
+}
+
+impl Analysis {
+    /// Every time a case was met and dealt with, in the order it happened.
+    /// A pair that had no name is left out, and so is a stage the timer was
+    /// stopped during.
+    pub fn met(&self) -> Vec<Met> {
+        let of = |set: Set, stage: &Phase, how: How| Met {
+            set,
+            case: stage.case,
+            how,
+            start: stage.start,
+            time: stage.time(),
+            turns: stage.turns(),
+            moves: solution::notation(&stage.steps),
+        };
+        let dealt_with = |stage: &&Phase| stage.status == Status::Done && stage.case.is_some();
+        let mut met = Vec::new();
+        for stage in &self.phases {
+            match Set::named(&stage.name) {
+                Some(Set::F2l) => met.extend(stage.parts.iter().filter(dealt_with).map(|pair| of(Set::F2l, pair, How::OneLook))),
+                Some(set) if stage.status == Status::Skipped => met.push(of(set, stage, How::OneLook)),
+                Some(set) if dealt_with(&stage) => {
+                    let seconds: Vec<&Phase> = stage.parts.iter().filter(dealt_with).collect();
+                    met.push(of(set, stage, if stage.parts.is_empty() { How::OneLook } else { How::TwoLooks }));
+                    met.extend(seconds.into_iter().map(|second| of(set, second, How::SecondLook)));
+                }
+                _ => {}
+            }
+        }
+        met
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -639,6 +703,43 @@ mod tests {
         // Nothing to do is no case.
         let analysis = read_stages(&[CROSS, PAIRS[0], PAIRS[1], PAIRS[2], PAIRS[3], "U2"]);
         assert_eq!(cases_of(&analysis.phases), ["-", "-", "-", "-", "-", "-"]);
+    }
+
+    #[test]
+    fn what_is_kept_of_a_solve_is_each_case_it_met() {
+        let line = |met: &Met| {
+            let case = met.case.map_or(format!("{} skip", met.set.name()), |case| case.to_string());
+            format!("{case} {:?} {}+{} {} [{}]", met.how, met.start.as_millis(), met.time.as_millis(), met.turns, met.moves)
+        };
+        let analysis = read_stages(&[CROSS, PAIRS[0], PAIRS[1], PAIRS[2], PAIRS[3], OLL, "U'", T_PERM, "U2"]);
+        assert_eq!(
+            analysis.met().iter().map(line).collect::<Vec<_>>(),
+            [
+                "F2L 1 OneLook 400+400 4 [U R U' R']",
+                "F2L 1 OneLook 800+500 4 [y' U R U' R']",
+                "F2L 3 OneLook 1300+300 3 [L' U' L]",
+                "F2L 4 OneLook 1600+400 4 [U2 L U L']",
+                "OLL 45 OneLook 2000+700 7 [U F R U R' U' F']",
+                "PLL T OneLook 2700+1600 16 [U' R U R' U' R' F R2 U' R' U' R U R' F' U2]",
+            ]
+        );
+
+        // Two looks: the case that was met, then the one the first look left.
+        let f2l = [CROSS, PAIRS[0], PAIRS[1], PAIRS[2], PAIRS[3]];
+        let last_layer = |rest: &[&str]| read_stages(&[&f2l[..], rest].concat()).met()[4..].iter().map(line).collect::<Vec<_>>();
+        let met = last_layer(&[SUNE, T_PERM, "U", U_PERM, "U'"]);
+        assert_eq!(met.len(), 3);
+        assert_eq!(met[0], "OLL 27 OneLook 2000+700 7 [R U R' U R U2 R']");
+        assert!(met[1].contains(" TwoLooks 2700+2700 27 [R U R' U' R' F R2 U' R' U' R U R' F' U R U' R U R U R U' R' U' R2 U']"), "{}", met[1]);
+        assert_eq!(met[2], "PLL Ua SecondLook 4100+1300 13 [U R U' R U R U R U' R' U' R2 U']");
+
+        // Nothing to do is kept as that; a stage never finished is not kept.
+        assert_eq!(last_layer(&["U", U_PERM, "U"])[0], "OLL skip OneLook 2000+0 0 []");
+        assert_eq!(last_layer(&[SUNE, "U'"]), ["OLL 27 OneLook 2000+700 7 [R U R' U R U2 R']", "PLL skip OneLook 2700+0 0 []"]);
+        let whole = steps(&[CROSS, PAIRS[0], PAIRS[1], PAIRS[2], PAIRS[3], OLL, T_PERM, "U"].join(" "));
+        let stopped = read(&start_for(&Stickers::solved(), &whole), &whole[..30], ms(3300));
+        assert_eq!(stopped.met().len(), 5);
+        assert_eq!(unknown("no reason").met(), []);
     }
 
     #[test]

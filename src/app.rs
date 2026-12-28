@@ -35,6 +35,7 @@ use eframe::egui;
 use tokio::sync::mpsc as async_mpsc;
 
 use crate::Options;
+use crate::algorithms::Algorithms;
 
 /// How long one quarter turn takes on screen when nothing is waiting behind it.
 const TURN_TIME: f32 = 0.11;
@@ -502,6 +503,15 @@ fn case_text(stage: &analysis::Phase) -> Option<String> {
     Some(if stage.name == case.set().name() { case.short() } else { case.to_string() })
 }
 
+/// The pages the window has, of which one is on show.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Tab {
+    /// The timer, the solves and their replays.
+    Solve,
+    /// The cases, and how each has gone.
+    Algorithms,
+}
+
 /// What is drawn on a button that moves a replay.
 #[derive(Clone, Copy)]
 enum Icon {
@@ -630,6 +640,8 @@ pub struct App {
     /// everything about the attempts themselves.
     book: Logbook,
     scrambles: mpsc::Receiver<Scramble>,
+    tab: Tab,
+    algorithms: Algorithms,
     /// The solve in the list that is being looked into: its details are
     /// open and the middle of the window is its replay.
     inspecting: Option<usize>,
@@ -672,6 +684,8 @@ impl App {
             display: Display::new(),
             book: Logbook::open(options.data),
             scrambles: scramble_supply(context.egui_ctx.clone()),
+            tab: Tab::Solve,
+            algorithms: Algorithms::new(),
             inspecting: None,
             replay: None,
             deleting: false,
@@ -796,9 +810,31 @@ impl App {
 
     /// Reads the keyboard. Runs first thing each frame, so that the times
     /// taken here are as close as possible to when the keys really moved.
+    /// Puts another page on show. Only between solves: the timer's keys
+    /// mean nothing on any page but its own.
+    fn show_tab(&mut self, tab: Tab, now: Instant) {
+        if tab == self.tab || self.book.session.phase(now) != Phase::Idle {
+            return;
+        }
+        self.book.session.cancel_hold();
+        self.book.save_changes();
+        if tab == Tab::Algorithms {
+            self.algorithms.refresh(&mut self.book);
+        }
+        self.tab = tab;
+    }
+
     fn handle_keys(&mut self, ui: &egui::Ui, now: Instant) {
         if self.renaming.is_some() {
             // The keyboard is busy typing a name. It can only come to this with the timer idle.
+            return;
+        }
+        if self.tab == Tab::Algorithms {
+            // No timer here to start. Escape puts away the case being
+            // looked at, or with none goes back to the timer.
+            if ui.input(|input| input.key_pressed(egui::Key::Escape)) && !self.algorithms.close() {
+                self.show_tab(Tab::Solve, now);
+            }
             return;
         }
         // Nothing here takes typed text, and a button holding the keyboard
@@ -863,8 +899,15 @@ impl App {
         }
     }
 
-    fn status_bar(&mut self, ui: &mut egui::Ui, idle: bool) {
+    fn status_bar(&mut self, ui: &mut egui::Ui, idle: bool, now: Instant) {
         ui.horizontal(|ui| {
+            for (tab, name) in [(Tab::Solve, "Solve"), (Tab::Algorithms, "Algorithms")] {
+                let label = ui.add_enabled(idle || self.tab == tab, egui::Button::selectable(self.tab == tab, name));
+                if label.clicked() {
+                    self.show_tab(tab, now);
+                }
+            }
+            ui.separator();
             let (colour, text) = match &self.status {
                 Status::Searching => (AMBER, "Looking for a cube - turn a face to wake it".to_owned()),
                 Status::Connecting(name) => (AMBER, format!("Connecting to {name}")),
@@ -879,6 +922,10 @@ impl App {
             }
             if let (Some(error), false) = (&self.last_error, matches!(self.status, Status::Connected(_))) {
                 ui.weak(format!("(last attempt: {error})"));
+            }
+            if self.tab != Tab::Solve {
+                // The buttons that follow are about the cube in hand.
+                return;
             }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 let connected = matches!(self.status, Status::Connected(_));
@@ -1287,9 +1334,14 @@ impl eframe::App for App {
 
         egui::Panel::top("status").show(ui, |ui| {
             ui.add_space(4.0);
-            self.status_bar(ui, phase == Phase::Idle);
+            self.status_bar(ui, phase == Phase::Idle, now);
             ui.add_space(4.0);
         });
+        if self.tab == Tab::Algorithms {
+            self.algorithms.show(ui, &mut self.book);
+            self.take_screenshot(&ui.ctx().clone());
+            return;
+        }
         egui::Panel::top("scramble").show(ui, |ui| {
             ui.add_space(10.0);
             self.scramble_panel(ui);

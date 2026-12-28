@@ -8,11 +8,13 @@
 //! held, whichever slot the pair belongs in, and however the top happens to
 //! be turned.
 
+use std::cmp::Reverse;
 use std::fmt;
 use std::sync::OnceLock;
+use std::time::Duration;
 
 use crate::moves::Face;
-use crate::solution;
+use crate::solution::{self, Layers, Step};
 use crate::state::CubeState;
 use crate::stickers::{Place, Stickers, normal};
 
@@ -71,6 +73,11 @@ impl Set {
         }
     }
 
+    /// The set with this name, as [`Self::name`] gives it.
+    pub fn named(name: &str) -> Option<Set> {
+        Set::ALL.into_iter().find(|set| set.name() == name)
+    }
+
     /// Its cases, in the order they are listed by.
     pub fn cases(self) -> Vec<Case> {
         match self {
@@ -87,6 +94,29 @@ impl Case {
             Case::F2l(_) => Set::F2l,
             Case::Oll(_) => Set::Oll,
             Case::Pll(_) => Set::Pll,
+        }
+    }
+
+    /// The case of `set` that [`Self::short`] writes this way.
+    pub fn named(set: Set, short: &str) -> Option<Case> {
+        set.cases().into_iter().find(|case| case.short() == short)
+    }
+
+    /// A cube with this case on it and nothing else to speak of, to draw
+    /// the case from: the cross down, and for a pair, its slot at front
+    /// right. Only the pieces the case is about are sure to be where a
+    /// cube could have them.
+    pub fn example(self) -> Stickers {
+        match self {
+            Case::F2l(number) => Stickers::from(&f2l_example(F2L[number as usize - 1])),
+            Case::Oll(number) => Stickers::from(&oll_example(OLL[number as usize - 1])),
+            Case::Pll(pll) => {
+                // As it is before the usual way of solving it.
+                let (.., usual) = PLL.iter().find(|(name, ..)| *name == pll).expect("every one is listed");
+                let mut cube = Stickers::solved();
+                solution::parse(usual).expect("written as steps").into_iter().rev().for_each(|step| cube.apply(step.inverse()));
+                most_in_place(&cube)
+            }
         }
     }
 
@@ -116,16 +146,8 @@ impl fmt::Display for Case {
 pub fn f2l(cube: &Stickers, cross: Face, slot: usize) -> Option<Case> {
     let seen = turned_least(Frame::new(cube, cross).pair(slot)?, turn_pair);
     let table = F2L_SEEN.get_or_init(|| {
-        let seen = |case: &&str| {
-            let (corner, edge) = case.split_once(' ').expect("a corner and an edge");
-            let (corner_at, twist) = (if corner.starts_with('D') { 4 } else { 0 }, digit(corner, 1));
-            let edge_at = ["UR", "UF", "UL", "UB", "", "", "", "", "FR"].iter().position(|name| *name == &edge[..2]).expect("an edge's place");
-            let mut state = CubeState::SOLVED;
-            state.cp.swap(4, corner_at);
-            state.co[corner_at] = twist;
-            state.ep.swap(8, edge_at);
-            state.eo[edge_at] = digit(edge, 2);
-            let cube = Stickers::from(&state);
+        let seen = |&case: &&str| {
+            let cube = Stickers::from(&f2l_example(case));
             turned_least(Frame::new(&cube, Face::D).pair(0).expect("a pair where it was put"), turn_pair)
         };
         F2L.iter().map(seen).collect()
@@ -138,13 +160,8 @@ pub fn f2l(cube: &Stickers, cross: Face, slot: usize) -> Option<Case> {
 pub fn oll(cube: &Stickers, cross: Face) -> Option<Case> {
     let seen = turned_least(Frame::new(cube, cross).twists()?, turn_layer);
     let table = OLL_SEEN.get_or_init(|| {
-        let seen = |&(edges, corners): &(&str, &str)| {
-            let mut state = CubeState::SOLVED;
-            for place in 0..4 {
-                state.eo[place] = digit(edges, place);
-                state.co[place] = digit(corners, place);
-            }
-            let cube = Stickers::from(&state);
+        let seen = |&case: &(&str, &str)| {
+            let cube = Stickers::from(&oll_example(case));
             turned_least(Frame::new(&cube, Face::D).twists().expect("a last layer"), turn_layer)
         };
         OLL.iter().map(seen).collect()
@@ -158,13 +175,8 @@ pub fn oll(cube: &Stickers, cross: Face) -> Option<Case> {
 pub fn pll(cube: &Stickers, cross: Face) -> Option<Case> {
     let seen = turned_least(Frame::new(cube, cross).places()?, turn_places);
     let table = PLL_SEEN.get_or_init(|| {
-        let seen = |&(_, edges, corners): &(Pll, &str, &str)| {
-            let mut state = CubeState::SOLVED;
-            for place in 0..4 {
-                state.ep[place] = digit(edges, place);
-                state.cp[place] = digit(corners, place);
-            }
-            let cube = Stickers::from(&state);
+        let seen = |&case: &(Pll, &str, &str, &str)| {
+            let cube = Stickers::from(&pll_example(case));
             turned_least(Frame::new(&cube, Face::D).places().expect("a last layer"), turn_places)
         };
         PLL.iter().map(seen).collect()
@@ -206,30 +218,95 @@ const OLL: [(&str, &str); 57] = [
 ];
 
 /// The permutations: which edge is at UR, UF, UL and UB, then which corner
-/// at URF, UFL, ULB and UBR, each numbered by where it belongs.
-const PLL: [(Pll, &str, &str); 21] = [
-    (Pll::Aa, "0123", "1203"),
-    (Pll::Ab, "0123", "2013"),
-    (Pll::E, "0123", "1032"),
-    (Pll::F, "2103", "1023"),
-    (Pll::Ga, "0312", "1203"),
-    (Pll::Gb, "0231", "2013"),
-    (Pll::Gc, "1203", "2013"),
-    (Pll::Gd, "2013", "1203"),
-    (Pll::H, "2301", "0123"),
-    (Pll::Ja, "1023", "1023"),
-    (Pll::Jb, "0213", "1023"),
-    (Pll::Na, "0321", "2103"),
-    (Pll::Nb, "2103", "2103"),
-    (Pll::Ra, "3120", "1023"),
-    (Pll::Rb, "0132", "1023"),
-    (Pll::T, "0321", "1023"),
-    (Pll::Ua, "2013", "0123"),
-    (Pll::Ub, "1203", "0123"),
-    (Pll::V, "0213", "2103"),
-    (Pll::Y, "1023", "2103"),
-    (Pll::Z, "1032", "0123"),
+/// at URF, UFL, ULB and UBR, each numbered by where it belongs. Then a
+/// usual way of solving it, which is what says from which side it is
+/// usually looked at and drawn.
+#[rustfmt::skip]
+const PLL: [(Pll, &str, &str, &str); 21] = [
+    (Pll::Aa, "0123", "1203", "x R' U R' D2 R U' R' D2 R2 x'"),
+    (Pll::Ab, "0123", "2013", "x R2 D2 R U R' D2 R U' R x'"),
+    (Pll::E, "0123", "1032", "x' R U' R' D R U R' D' R U R' D R U' R' D' x"),
+    (Pll::F, "2103", "1023", "R' U' F' R U R' U' R' F R2 U' R' U' R U R' U R"),
+    (Pll::Ga, "0312", "1203", "R2 U R' U R' U' R U' R2 D U' R' U R D'"),
+    (Pll::Gb, "0231", "2013", "R' U' R U D' R2 U R' U R U' R U' R2 D"),
+    (Pll::Gc, "1203", "2013", "R2 U' R U' R U R' U R2 D' U R U' R' D"),
+    (Pll::Gd, "2013", "1203", "R U R' U' D R2 U' R U' R' U R' U R2 D'"),
+    (Pll::H, "2301", "0123", "M2 U M2 U2 M2 U M2"),
+    (Pll::Ja, "1023", "1023", "x R2 F R F' R U2 r' U r U2 x'"),
+    (Pll::Jb, "0213", "1023", "R U R' F' R U R' U' R' F R2 U' R'"),
+    (Pll::Na, "0321", "2103", "R U R' U R U R' F' R U R' U' R' F R2 U' R' U2 R U' R'"),
+    (Pll::Nb, "2103", "2103", "R' U R U' R' F' U' F R U R' F R' F' R U' R"),
+    (Pll::Ra, "3120", "1023", "R U' R' U' R U R D R' U' R D' R' U2 R'"),
+    (Pll::Rb, "0132", "1023", "R2 F R U R U' R' F' R U2 R' U2 R"),
+    (Pll::T, "0321", "1023", "R U R' U' R' F R2 U' R' U' R U R' F'"),
+    (Pll::Ua, "2013", "0123", "R U' R U R U R U' R' U' R2"),
+    (Pll::Ub, "1203", "0123", "R2 U R U R' U' R' U' R' U R'"),
+    (Pll::V, "0213", "2103", "R' U R' U' B' R' B2 U' B' U B' R B R"),
+    (Pll::Y, "1023", "2103", "F R U' R' U' R U R' F' R U R' U' R' F R F'"),
+    (Pll::Z, "1032", "0123", "M' U M2 U M2 U M' U2 M2"),
 ];
+
+fn f2l_example(case: &str) -> CubeState {
+    let (corner, edge) = case.split_once(' ').expect("a corner and an edge");
+    let (corner_at, twist) = (if corner.starts_with('D') { 4 } else { 0 }, digit(corner, 1));
+    let edge_at = ["UR", "UF", "UL", "UB", "", "", "", "", "FR"].iter().position(|name| *name == &edge[..2]).expect("an edge's place");
+    let mut state = CubeState::SOLVED;
+    state.cp.swap(4, corner_at);
+    state.co[corner_at] = twist;
+    state.ep.swap(8, edge_at);
+    state.eo[edge_at] = digit(edge, 2);
+    state
+}
+
+fn oll_example((edges, corners): (&str, &str)) -> CubeState {
+    let mut state = CubeState::SOLVED;
+    for place in 0..4 {
+        state.eo[place] = digit(edges, place);
+        state.co[place] = digit(corners, place);
+    }
+    state
+}
+
+fn pll_example((_, edges, corners, _): (Pll, &str, &str, &str)) -> CubeState {
+    let mut state = CubeState::SOLVED;
+    for place in 0..4 {
+        state.ep[place] = digit(edges, place);
+        state.cp[place] = digit(corners, place);
+    }
+    state
+}
+
+/// A last layer to permute as it is drawn: looking the same from the same
+/// side, but turned against the rest of the cube whichever way leaves the
+/// most of it where it belongs. Which pieces have to go where depends on
+/// that turn, and a way of solving a case may end with one; without it,
+/// three corners and three edges going round would as soon be drawn as two
+/// corners changing places and four edges going round.
+fn most_in_place(cube: &Stickers) -> Stickers {
+    let turned = |by: u8| {
+        let mut cube = cube.clone();
+        if by > 0 {
+            // The layer one way and the whole cube back the other: the
+            // layer looks as it did, and the rest has gone round under it.
+            cube.apply(Step::new(Layers::Face, Face::U, by, Duration::ZERO));
+            cube.apply(Step::new(Layers::Whole, Face::U, 4 - by, Duration::ZERO));
+        }
+        // Each colour called by the side its centre is on now, the rest of
+        // the cube is as it was, and the layer's colours have changed instead.
+        cube.recoloured(|colour| cube.side_of(colour))
+    };
+    let order = |cube: &Stickers| {
+        let places = Frame::new(cube, Face::D).places().expect("a last layer");
+        let home = |pieces: &[u8]| pieces.iter().enumerate().filter(|&(at, &piece)| at == piece as usize).count();
+        // How many pieces the longest round of changing places takes in.
+        let longest = |pieces: &[u8]| (0..4).map(|start| 1 + std::iter::successors(Some(pieces[start] as usize), |&at| Some(pieces[at] as usize)).take_while(|&at| at != start).count()).max();
+        let (edges, corners) = places.split_at(4);
+        // The most at home; then no round longer than need be; then the
+        // corners at home sooner than the edges.
+        (Reverse(home(edges) + home(corners)), longest(edges).max(longest(corners)), Reverse(home(corners)))
+    };
+    (0..4).map(turned).min_by_key(order).expect("four ways to choose from")
+}
 
 fn digit(text: &str, at: usize) -> u8 {
     text.as_bytes()[at] - b'0'
@@ -406,6 +483,73 @@ mod tests {
     }
 
     #[test]
+    fn every_case_can_be_shown_and_found_again_by_name() {
+        for set in Set::ALL {
+            assert_eq!(Set::named(set.name()), Some(set));
+            for case in set.cases() {
+                assert_eq!(Case::named(set, &case.short()), Some(case));
+                let cube = case.example();
+                // Looked at with the cube as it starts: white on top, green in front.
+                assert_eq!(cube.centres(), Face::ALL, "{case}");
+                let read = match set {
+                    Set::F2l => f2l(&cube, Face::D, 0),
+                    Set::Oll => oll(&cube, Face::D),
+                    Set::Pll => pll(&cube, Face::D),
+                };
+                assert_eq!(read, Some(case));
+            }
+        }
+        assert_eq!((Set::named("ZBLL"), Case::named(Set::Oll, "58"), Case::named(Set::Pll, "12"), Case::named(Set::F2l, "0")), (None, None, None, None));
+    }
+
+    #[test]
+    fn permutations_are_drawn_with_as_much_in_place_as_can_be() {
+        for (pll, edges, corners) in [
+            (Pll::Aa, 0, 3),
+            (Pll::Ab, 0, 3),
+            (Pll::E, 0, 4),
+            (Pll::F, 2, 2),
+            // Three edges and three corners going round, never two and four.
+            (Pll::Ga, 3, 3),
+            (Pll::Gb, 3, 3),
+            (Pll::Gc, 3, 3),
+            (Pll::Gd, 3, 3),
+            // The edges change places, not the corners.
+            (Pll::H, 4, 0),
+            (Pll::Ja, 2, 2),
+            (Pll::Jb, 2, 2),
+            (Pll::Na, 2, 2),
+            (Pll::Nb, 2, 2),
+            // Two edges and two corners changing places, never three and three.
+            (Pll::Ra, 2, 2),
+            (Pll::Rb, 2, 2),
+            (Pll::T, 2, 2),
+            (Pll::Ua, 3, 0),
+            (Pll::Ub, 3, 0),
+            (Pll::V, 2, 2),
+            (Pll::Y, 2, 2),
+            (Pll::Z, 4, 0),
+        ] {
+            let cube = Case::Pll(pll).example();
+            let places = Frame::new(&cube, Face::D).places().unwrap();
+            let moved = |pieces: &[u8]| pieces.iter().enumerate().filter(|&(at, &piece)| at != piece as usize).count();
+            assert_eq!((moved(&places[..4]), moved(&places[4..])), (edges, corners), "{pll:?}");
+        }
+        // It looks the same from the same side as before its usual way of
+        // solving it: the same stickers alike on the rim, whatever their colours.
+        let (.., usual) = PLL.iter().find(|(pll, ..)| *pll == Pll::Gd).unwrap();
+        let before = solved_by("", usual);
+        let drawn = Case::Pll(Pll::Gd).example();
+        let rim = |cube: &Stickers| -> Vec<Face> {
+            let frame = Frame::new(cube, Face::D);
+            (0..4).flat_map(|at| [frame.corner(Face::U, (at + 3) % 4)[2], frame.top_edge(at)[1], frame.corner(Face::U, at)[1]]).collect()
+        };
+        let alike = |rim: Vec<Face>| -> Vec<usize> { rim.iter().map(|colour| rim.iter().position(|other| other == colour).unwrap()).collect() };
+        assert_ne!(rim(&before), rim(&drawn), "this one's usual way ends with the layer turned");
+        assert_eq!(alike(rim(&before)), alike(rim(&drawn)));
+    }
+
+    #[test]
     fn cases_are_written_as_they_are_spoken_of() {
         assert_eq!(Case::F2l(12).to_string(), "F2L 12");
         assert_eq!(Case::Oll(37).to_string(), "OLL 37");
@@ -486,29 +630,9 @@ mod tests {
 
     #[test]
     fn permutations_are_known_by_what_solves_them() {
-        for (name, algorithm) in [
-            (Pll::Aa, "x R' U R' D2 R U' R' D2 R2 x'"),
-            (Pll::Ab, "x R2 D2 R U R' D2 R U' R x'"),
-            (Pll::E, "x' R U' R' D R U R' D' R U R' D R U' R' D' x"),
-            (Pll::F, "R' U' F' R U R' U' R' F R2 U' R' U' R U R' U R"),
-            (Pll::Ga, "R2 U R' U R' U' R U' R2 D U' R' U R D'"),
-            (Pll::Gb, "R' U' R U D' R2 U R' U R U' R U' R2 D"),
-            (Pll::Gc, "R2 U' R U' R U R' U R2 D' U R U' R' D"),
-            (Pll::Gd, "R U R' U' D R2 U' R U' R' U R' U R2 D'"),
-            (Pll::H, "M2 U M2 U2 M2 U M2"),
-            (Pll::Ja, "x R2 F R F' R U2 r' U r U2 x'"),
-            (Pll::Jb, "R U R' F' R U R' U' R' F R2 U' R'"),
-            (Pll::Na, "R U R' U R U R' F' R U R' U' R' F R2 U' R' U2 R U' R'"),
-            (Pll::Nb, "R' U R U' R' F' U' F R U R' F R' F' R U' R"),
-            (Pll::Ra, "R U' R' U' R U R D R' U' R D' R' U2 R'"),
-            (Pll::Rb, "R2 F R U R U' R' F' R U2 R' U2 R"),
-            (Pll::T, "R U R' U' R' F R2 U' R' U' R U R' F'"),
-            (Pll::Ua, "R U' R U R U R U' R' U' R2"),
-            (Pll::Ub, "R2 U R U R' U' R' U' R' U R'"),
-            (Pll::V, "R' U R' U' y R' F' R2 U' R' U R' F R F"),
-            (Pll::Y, "F R U' R' U' R U R' F' R U R' U' R' F R F'"),
-            (Pll::Z, "M' U M2 U M2 U M' U2 M2"),
-        ] {
+        // Each by its usual way, which the list of them has from another
+        // source than it has what the case looks like.
+        for (name, _, _, algorithm) in PLL {
             // However the top is turned before and after, however the cube is held.
             for (before, after) in [("", ""), ("U", ""), ("", "U'"), ("U2 y", "U"), ("z2 U'", "U2"), ("x' y", "U'")] {
                 let cube = solved_by(before, &format!("{algorithm} {after}"));

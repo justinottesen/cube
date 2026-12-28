@@ -6,6 +6,11 @@
 //! those, such as the written solution, is worked out again on loading, so
 //! it improves as the working-out does.
 //!
+//! One thing that is worked out is kept all the same: which cases each
+//! solve met, a row for each in `stages`, so that every time a case came up
+//! can be found without reading every solve again. A solve's rows are made
+//! again whenever the way of reading solves has changed since they were.
+//!
 //! The file is ordinary SQLite and meant to be readable with other tools.
 //! Times are integers: microseconds for durations, milliseconds since 1970
 //! for dates. Lists are JSON text.
@@ -17,6 +22,8 @@ use rusqlite::{Connection, OptionalExtension, params};
 use serde_json::{Value, json};
 
 use crate::Error;
+use crate::analysis::{How, Met};
+use crate::cases::{Case, Set};
 use crate::orientation::Rotation;
 use crate::penalty::{self, Outcome, Problem};
 use crate::scramble::Scramble;
@@ -25,7 +32,7 @@ use crate::solution::{Action, Recorded};
 
 /// The layout of the file. Raised whenever the tables change shape, with a
 /// step added to [`Store::prepare`] that brings an older file up to date.
-const VERSION: i64 = 1;
+const VERSION: i64 = 2;
 
 const TABLES: &str = "
 CREATE TABLE sessions (
@@ -61,11 +68,83 @@ CREATE TABLE settings (
 );
 ";
 
+/// What layout 2 adds to layout 1.
+const STAGES: &str = "
+-- The cases the solves met: a row for each time a stage whose cases have
+-- names came up and was dealt with. All of it follows from `solves`.
+CREATE TABLE stages (
+    solve_id  INTEGER NOT NULL REFERENCES solves(id) ON DELETE CASCADE,
+    -- Its place among the solve's rows, in the order things happened.
+    position  INTEGER NOT NULL,
+    -- 'F2L', 'OLL' or 'PLL'.
+    stage     TEXT NOT NULL,
+    -- The case, by its number or its letters; 'skip' if there was nothing to do.
+    name      TEXT NOT NULL,
+    -- 'one_look'; or 'two_looks', and then the second look has the next
+    -- row, marked 'second_look', for the case the first look left.
+    how       TEXT NOT NULL,
+    -- Since the start of the solve.
+    start_us  INTEGER NOT NULL,
+    time_us   INTEGER NOT NULL,
+    turns     INTEGER NOT NULL,
+    -- As written in the solution.
+    moves     TEXT NOT NULL,
+    PRIMARY KEY (solve_id, position)
+);
+CREATE INDEX stages_by_case ON stages (stage, name);
+-- Which way of reading solves a solve's rows in `stages` come from. 0 if none.
+ALTER TABLE solves ADD COLUMN reading INTEGER NOT NULL DEFAULT 0;
+";
+
+/// What a skip is called in `stages.name`.
+const SKIP: &str = "skip";
+
 /// A named list of solves.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct StoredSession {
     pub id: i64,
     pub name: String,
+}
+
+/// The figures for one case, over every time it was met.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CaseTotals {
+    pub set: Set,
+    /// `None` for the times there was nothing to do.
+    pub case: Option<Case>,
+    pub count: usize,
+    /// All the times added up.
+    pub time: Duration,
+    pub best: Duration,
+    /// All the turns added up.
+    pub turns: usize,
+}
+
+impl CaseTotals {
+    pub fn mean(&self) -> Duration {
+        self.time / self.count.max(1) as u32
+    }
+
+    pub fn mean_turns(&self) -> f32 {
+        self.turns as f32 / self.count.max(1) as f32
+    }
+
+    /// Turns a second over all of them together.
+    pub fn tps(&self) -> Option<f32> {
+        crate::analysis::tps(self.turns, self.time)
+    }
+}
+
+/// One time a case was met, and the solve it was met in.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Occurrence {
+    pub solve: i64,
+    pub session: String,
+    /// When that solve's timer stopped.
+    pub finished: SystemTime,
+    /// That solve's time as timed, before penalties.
+    pub solve_time: Duration,
+    pub met: Met,
 }
 
 pub struct Store {
@@ -100,15 +179,18 @@ impl Store {
     fn prepare(db: Connection) -> Result<Self, Error> {
         db.pragma_update(None, "foreign_keys", true)?;
         let version: i64 = db.pragma_query_value(None, "user_version", |row| row.get(0))?;
-        match version {
-            0 => {
-                let setup = db.unchecked_transaction()?;
-                setup.execute_batch(TABLES)?;
-                setup.pragma_update(None, "user_version", VERSION)?;
-                setup.commit()?;
-            }
-            VERSION => {}
+        // What it takes to bring a file of each layout up to date.
+        let steps: &[&str] = match version {
+            0 => &[TABLES, STAGES],
+            1 => &[STAGES],
+            VERSION => &[],
             newer => return Err(format!("the file was written by a newer version of this program (layout {newer}, this one knows {VERSION})").into()),
+        };
+        if !steps.is_empty() {
+            let setup = db.unchecked_transaction()?;
+            steps.iter().try_for_each(|step| setup.execute_batch(step))?;
+            setup.pragma_update(None, "user_version", VERSION)?;
+            setup.commit()?;
         }
         Ok(Self { db })
     }
@@ -143,11 +225,22 @@ impl Store {
 
     /// A session's solves, oldest first, each with the id it is stored under.
     pub fn solves(&self, session: i64) -> Result<Vec<(i64, SolveRecord)>, Error> {
-        let mut query = self.db.prepare(
+        self.solves_where("session_id = ?1", session)
+    }
+
+    /// The solves of every session that are not kept as read in this way:
+    /// read in an earlier way, or not at all.
+    pub fn unread(&self, reading: i64) -> Result<Vec<(i64, SolveRecord)>, Error> {
+        self.solves_where("reading != ?1", reading)
+    }
+
+    /// The solves for which `condition` holds of `value`, oldest first.
+    fn solves_where(&self, condition: &str, value: i64) -> Result<Vec<(i64, SolveRecord)>, Error> {
+        let mut query = self.db.prepare(&format!(
             "SELECT id, finished_ms, time_us, scramble, picked_up, problems, events, after_stop, lost_moves
-             FROM solves WHERE session_id = ?1 ORDER BY id",
-        )?;
-        let mut rows = query.query(params![session])?;
+             FROM solves WHERE {condition} ORDER BY id"
+        ))?;
+        let mut rows = query.query(params![value])?;
         let mut solves = Vec::new();
         while let Some(row) = rows.next()? {
             let id: i64 = row.get(0)?;
@@ -196,12 +289,14 @@ impl Store {
         Ok(self.db.last_insert_rowid())
     }
 
-    /// Stores a solve again, in place of what is there under `id`.
+    /// Stores a solve again, in place of what is there under `id`. What was
+    /// kept of how it read no longer holds, and is marked so.
+    ///
     pub fn update_solve(&self, id: i64, solve: &SolveRecord) -> Result<(), Error> {
         let (plus_seconds, dnf) = penalties(solve);
         let changed = self.db.execute(
             "UPDATE solves SET finished_ms = ?2, time_us = ?3, plus_seconds = ?4, dnf = ?5, scramble = ?6, picked_up = ?7,
-                               problems = ?8, events = ?9, after_stop = ?10, lost_moves = ?11
+                               problems = ?8, events = ?9, after_stop = ?10, lost_moves = ?11, reading = 0
              WHERE id = ?1",
             params![
                 id,
@@ -223,10 +318,116 @@ impl Store {
         Ok(())
     }
 
+    /// Takes a solve out, and what was kept of it with it.
     pub fn delete_solve(&self, id: i64) -> Result<(), Error> {
         self.db.execute("DELETE FROM solves WHERE id = ?1", params![id])?;
         Ok(())
     }
+
+    /// Keeps the cases these solves met, in place of whatever was kept of
+    /// them before, as read in the way numbered `reading`. All or nothing.
+    pub fn keep_readings(&self, reading: i64, solves: &[(i64, Vec<Met>)]) -> Result<(), Error> {
+        let all = self.db.unchecked_transaction()?;
+        for (id, met) in solves {
+            all.execute("DELETE FROM stages WHERE solve_id = ?1", params![id])?;
+            for (position, met) in met.iter().enumerate() {
+                all.execute(
+                    "INSERT INTO stages (solve_id, position, stage, name, how, start_us, time_us, turns, moves)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+                    params![
+                        id,
+                        position as i64,
+                        met.set.name(),
+                        met.case.map_or(SKIP.to_owned(), Case::short),
+                        how_text(met.how),
+                        met.start.as_micros() as i64,
+                        met.time.as_micros() as i64,
+                        met.turns as i64,
+                        met.moves,
+                    ],
+                )?;
+            }
+            all.execute("UPDATE solves SET reading = ?2 WHERE id = ?1", params![id, reading])?;
+        }
+        all.commit()?;
+        Ok(())
+    }
+
+    /// The figures for every case that was ever met, over all sessions.
+    pub fn case_totals(&self) -> Result<Vec<CaseTotals>, Error> {
+        let mut query = self.db.prepare(
+            "SELECT stage, name, COUNT(*), SUM(time_us), MIN(time_us), SUM(turns) FROM stages GROUP BY stage, name ORDER BY stage, name",
+        )?;
+        let mut rows = query.query([])?;
+        let mut totals = Vec::new();
+        while let Some(row) = rows.next()? {
+            let (set, case) = case_from_text(&row.get::<_, String>(0)?, &row.get::<_, String>(1)?)?;
+            totals.push(CaseTotals {
+                set,
+                case,
+                count: row.get::<_, i64>(2)? as usize,
+                time: micros(row.get(3)?),
+                best: micros(row.get(4)?),
+                turns: row.get::<_, i64>(5)? as usize,
+            });
+        }
+        Ok(totals)
+    }
+
+    /// The times a case was met, or with `None` the times its stage was
+    /// skipped: the latest first, and `most` of them at most.
+    pub fn occurrences(&self, set: Set, case: Option<Case>, most: usize) -> Result<Vec<Occurrence>, Error> {
+        let mut query = self.db.prepare(
+            "SELECT solves.id, sessions.name, solves.finished_ms, solves.time_us,
+                    stages.how, stages.start_us, stages.time_us, stages.turns, stages.moves
+             FROM stages JOIN solves ON solves.id = stages.solve_id JOIN sessions ON sessions.id = solves.session_id
+             WHERE stages.stage = ?1 AND stages.name = ?2
+             ORDER BY solves.finished_ms DESC, solves.id DESC, stages.position DESC LIMIT ?3",
+        )?;
+        let mut rows = query.query(params![set.name(), case.map_or(SKIP.to_owned(), Case::short), most as i64])?;
+        let mut found = Vec::new();
+        while let Some(row) = rows.next()? {
+            found.push(Occurrence {
+                solve: row.get(0)?,
+                session: row.get(1)?,
+                finished: UNIX_EPOCH + Duration::from_millis(row.get::<_, i64>(2)?.max(0) as u64),
+                solve_time: micros(row.get(3)?),
+                met: Met {
+                    set,
+                    case,
+                    how: how_from_text(&row.get::<_, String>(4)?)?,
+                    start: micros(row.get(5)?),
+                    time: micros(row.get(6)?),
+                    turns: row.get::<_, i64>(7)? as usize,
+                    moves: row.get(8)?,
+                },
+            });
+        }
+        Ok(found)
+    }
+}
+
+fn micros(stored: i64) -> Duration {
+    Duration::from_micros(stored.max(0) as u64)
+}
+
+fn how_text(how: How) -> &'static str {
+    match how {
+        How::OneLook => "one_look",
+        How::TwoLooks => "two_looks",
+        How::SecondLook => "second_look",
+    }
+}
+
+fn how_from_text(text: &str) -> Result<How, Error> {
+    [How::OneLook, How::TwoLooks, How::SecondLook].into_iter().find(|&how| how_text(how) == text).ok_or_else(|| format!("bad look: {text}").into())
+}
+
+fn case_from_text(stage: &str, name: &str) -> Result<(Set, Option<Case>), Error> {
+    let bad = || format!("bad case: {stage} {name}");
+    let set = Set::named(stage).ok_or_else(bad)?;
+    let case = if name == SKIP { None } else { Some(Case::named(set, name).ok_or_else(bad)?) };
+    Ok((set, case))
 }
 
 fn unix_ms(time: SystemTime) -> i64 {
@@ -386,6 +587,77 @@ mod tests {
         store.delete_solve(ids[0]).unwrap();
         let left: Vec<i64> = store.solves(session.id).unwrap().iter().map(|(id, _)| *id).collect();
         assert_eq!(left, ids[1..]);
+    }
+
+    fn met(case: Case, how: How, ms: u64, turns: usize, moves: &str) -> Met {
+        Met { set: case.set(), case: Some(case), how, start: Duration::from_millis(2_000), time: Duration::from_millis(ms), turns, moves: moves.to_owned() }
+    }
+
+    #[test]
+    fn the_cases_solves_met_are_kept_and_found_by_case() {
+        let store = Store::in_memory().unwrap();
+        let session = store.create_session("Main", at(1)).unwrap();
+        let mut later = plain(11.0);
+        later.finished += Duration::from_secs(60);
+        let ids = [store.add_solve(session.id, &plain(10.0)).unwrap(), store.add_solve(session.id, &later).unwrap()];
+        assert_eq!(store.unread(3).unwrap().len(), 2);
+        assert_eq!(store.case_totals().unwrap(), []);
+
+        let sune = met(Case::Oll(27), How::OneLook, 1_000, 7, "R U R' U R U2 R'");
+        let skip = Met { set: Set::Pll, case: None, how: How::OneLook, start: Duration::from_secs(3), time: Duration::ZERO, turns: 0, moves: String::new() };
+        let first = vec![met(Case::F2l(4), How::OneLook, 800, 3, "R U R'"), sune.clone(), skip.clone()];
+        let slower = met(Case::Oll(27), How::SecondLook, 2_000, 9, "U2 R U R' U R U2 R'");
+        let second = vec![met(Case::Oll(3), How::TwoLooks, 3_500, 16, "F R U R' U' F' U2 R U R' U R U2 R'"), slower.clone(), met(Case::Pll(crate::cases::Pll::Ga), How::OneLook, 2_500, 15, "x")];
+        store.keep_readings(3, &[(ids[0], first), (ids[1], second.clone())]).unwrap();
+        assert_eq!(store.unread(3).unwrap(), []);
+        assert_eq!(store.unread(4).unwrap().len(), 2, "a newer way of reading leaves them all to be read again");
+
+        let totals = store.case_totals().unwrap();
+        let of = |set: Set, case: Option<Case>| *totals.iter().find(|totals| (totals.set, totals.case) == (set, case)).unwrap();
+        assert_eq!(totals.len(), 5);
+        let sunes = of(Set::Oll, Some(Case::Oll(27)));
+        assert_eq!((sunes.count, sunes.time, sunes.best, sunes.turns), (2, Duration::from_secs(3), Duration::from_secs(1), 16));
+        assert_eq!((sunes.mean(), sunes.mean_turns(), sunes.tps()), (Duration::from_millis(1_500), 8.0, Some(16.0 / 3.0)));
+        assert_eq!((of(Set::Pll, None).count, of(Set::Pll, None).tps()), (1, None));
+
+        // The latest first, each with the solve it was in.
+        let found = store.occurrences(Set::Oll, Some(Case::Oll(27)), 10).unwrap();
+        assert_eq!(found.iter().map(|found| (found.solve, found.solve_time.as_secs(), found.met.clone())).collect::<Vec<_>>(), [(ids[1], 11, slower), (ids[0], 10, sune)]);
+        assert_eq!((found[0].session.as_str(), found[0].finished), ("Main", later.finished));
+        assert_eq!(store.occurrences(Set::Oll, Some(Case::Oll(27)), 1).unwrap().len(), 1);
+        assert_eq!(store.occurrences(Set::Pll, None, 10).unwrap()[0].met, skip);
+        assert_eq!(store.occurrences(Set::Oll, Some(Case::Oll(1)), 10).unwrap(), []);
+
+        // Kept again, it replaces what was kept. Altered, it is to be read again. Deleted, it is gone.
+        store.keep_readings(3, &[(ids[0], Vec::new())]).unwrap();
+        assert_eq!(store.case_totals().unwrap().len(), 3);
+        store.update_solve(ids[0], &plain(10.5)).unwrap();
+        assert_eq!(store.unread(3).unwrap().iter().map(|(id, _)| *id).collect::<Vec<_>>(), [ids[0]]);
+        store.delete_solve(ids[1]).unwrap();
+        assert_eq!(store.case_totals().unwrap(), []);
+    }
+
+    #[test]
+    fn a_file_of_an_earlier_layout_is_brought_up_to_date() {
+        let db = Connection::open_in_memory().unwrap();
+        db.execute_batch(TABLES).unwrap();
+        db.pragma_update(None, "user_version", 1).unwrap();
+        db.execute_batch(
+            "INSERT INTO sessions (id, name, created_ms) VALUES (1, 'Old', 5);
+             INSERT INTO solves (session_id, finished_ms, time_us, plus_seconds, dnf, scramble, picked_up, problems, events, after_stop, lost_moves)
+             VALUES (1, 1000, 9870000, 0, 0, NULL, 'x2 y', '[]', '[[100, \"R\"]]', '[]', 0);",
+        )
+        .unwrap();
+
+        let store = Store::prepare(db).unwrap();
+        let version: i64 = store.db.pragma_query_value(None, "user_version", |row| row.get(0)).unwrap();
+        assert_eq!(version, VERSION);
+        // What was there is still there, and waiting to be read.
+        let solves = store.solves(1).unwrap();
+        assert_eq!((solves.len(), solves[0].1.time, solves[0].1.events.len(), solves[0].1.picked_up.len()), (1, Duration::from_millis(9_870), 1, 2));
+        assert_eq!(store.unread(1).unwrap(), solves);
+        store.keep_readings(1, &[(solves[0].0, vec![met(Case::F2l(1), How::OneLook, 500, 4, "U R U' R'")])]).unwrap();
+        assert_eq!((store.unread(1).unwrap().len(), store.case_totals().unwrap().len()), (0, 1));
     }
 
     #[test]

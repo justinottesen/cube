@@ -3,11 +3,14 @@
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime};
 
+use cube::analysis::READING;
+use cube::cases::{Case, Pll, Set};
 use cube::logbook::Logbook;
 use cube::moves::{Face, Move};
 use cube::orientation::Orientation;
 use cube::penalty::Problem;
 use cube::state::CubeState;
+use cube::store::Store;
 
 /// A file name of this test's own, in a directory that is not there yet.
 fn fresh(name: &str) -> PathBuf {
@@ -171,4 +174,85 @@ fn without_a_usable_file_the_timer_still_works_and_says_so() {
     assert!(book.delete_solve(0));
     assert!(!book.new_session());
     assert!(book.error().is_some(), "and goes on saying so");
+}
+
+/// Times a solve made on a cube: these face turns, a tenth of a second
+/// apart, from wherever they have to start to end solved.
+fn solve_on_cube(book: &mut Logbook, now: &mut Instant, turns: &str) {
+    let turns: Vec<Move> = turns
+        .split_whitespace()
+        .flat_map(|word| {
+            let face = Face::ALL.into_iter().find(|face| word.starts_with(face.letter())).unwrap();
+            std::iter::repeat_n(Move::new(face, word.ends_with('\'')), if word.ends_with('2') { 2 } else { 1 })
+        })
+        .collect();
+    let mut cube = CubeState::SOLVED;
+    turns.iter().rev().for_each(|turn| cube.apply(Move::new(turn.face, !turn.prime)));
+    book.session.cube_synced(cube, *now);
+
+    book.session.key_down(true, *now, SystemTime::now());
+    *now += Duration::from_millis(400);
+    assert!(book.session.start_key_up(*now));
+    for turn in turns {
+        *now += Duration::from_millis(100);
+        cube.apply(turn);
+        book.session.cube_turned(turn, cube, Orientation::HOME, *now);
+    }
+    assert!(cube.is_solved());
+    *now += Duration::from_millis(200);
+    assert!(book.session.key_down(false, *now, SystemTime::now()));
+    book.save_changes();
+    *now += Duration::from_secs(3);
+}
+
+#[test]
+fn the_cases_solves_meet_are_kept_to_be_looked_up() {
+    const SOLVE: &str = "R' F D2 L U R U' R' U' L' U L U R' U' R U2 L U L' U F R U R' U' F' R U R' U' R' F R2 U' R' U' R U R' F' U2";
+    let path = fresh("cases");
+    let mut now = Instant::now();
+    let counts = |book: &mut Logbook| -> Vec<(Set, Option<Case>, usize)> {
+        book.case_totals().into_iter().map(|totals| (totals.set, totals.case, totals.count)).collect()
+    };
+    let once = [
+        (Set::F2l, Some(Case::F2l(1)), 1),
+        (Set::F2l, Some(Case::F2l(2)), 1),
+        (Set::F2l, Some(Case::F2l(3)), 1),
+        (Set::F2l, Some(Case::F2l(4)), 1),
+        (Set::Oll, Some(Case::Oll(45)), 1),
+        (Set::Pll, Some(Case::Pll(Pll::T)), 1),
+    ];
+    {
+        let mut book = open(&path);
+        assert_eq!(counts(&mut book), []);
+        solve_on_cube(&mut book, &mut now, SOLVE);
+        assert_eq!(counts(&mut book), once);
+        let found = book.occurrences(Set::Pll, Some(Case::Pll(Pll::T)), 10);
+        assert_eq!(found.len(), 1);
+        assert_eq!((found[0].session.as_str(), found[0].met.moves.as_str()), ("Session 1", "R U R' U' R' F R2 U' R' U' R U R' F' U2"));
+        // Fifteen turns, two of them half turns that the cube reports as two each.
+        assert_eq!((found[0].met.turns, found[0].met.time), (15, Duration::from_millis(1_700)));
+
+        // A solve in another session counts too; a deleted one no longer does.
+        assert!(book.new_session());
+        solve_on_cube(&mut book, &mut now, SOLVE);
+        solve_on_cube(&mut book, &mut now, SOLVE);
+        assert_eq!(counts(&mut book)[5], (Set::Pll, Some(Case::Pll(Pll::T)), 3));
+        assert!(book.delete_solve(0));
+        assert_eq!(counts(&mut book)[5], (Set::Pll, Some(Case::Pll(Pll::T)), 2));
+        assert_eq!(book.occurrences(Set::Pll, Some(Case::Pll(Pll::T)), 10).iter().map(|found| found.session.as_str()).collect::<Vec<_>>(), ["Session 2", "Session 1"]);
+        assert!(book.delete_solve(0));
+    }
+    // There next time, without being worked out again.
+    assert_eq!(counts(&mut open(&path)), once);
+
+    // What was kept by an earlier way of reading, or never kept at all, is
+    // made anew on opening.
+    {
+        let store = Store::open(&path).unwrap();
+        let stale: Vec<_> = store.unread(READING - 1).unwrap().into_iter().map(|(id, _)| (id, Vec::new())).collect();
+        assert_eq!(stale.len(), 1);
+        store.keep_readings(READING - 1, &stale).unwrap();
+        assert_eq!(store.case_totals().unwrap(), []);
+    }
+    assert_eq!(counts(&mut open(&path)), once);
 }
