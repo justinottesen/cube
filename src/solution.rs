@@ -88,16 +88,29 @@ pub struct Step {
     pub quarters: u8,
     /// When it began, since the start of the solve.
     pub at: Duration,
+    /// When the last turn that went into it was made: later than `at` for a
+    /// half turn, or a slice whose two layers were reported apart.
+    pub until: Duration,
 }
 
 impl Step {
+    /// A step made in one go at `at`.
+    pub fn new(layers: Layers, face: Face, quarters: u8, at: Duration) -> Self {
+        Self { layers, face, quarters, at, until: at }
+    }
+
     fn rotation(rotation: Rotation, at: Duration) -> Self {
         let face = match rotation.axis {
             Axis::X => Face::R,
             Axis::Y => Face::U,
             Axis::Z => Face::F,
         };
-        Self { layers: Layers::Whole, face, quarters: rotation.quarters, at }
+        Self::new(Layers::Whole, face, rotation.quarters, at)
+    }
+
+    /// Whether it turns part of the cube against the rest, as a rotation does not.
+    pub fn is_turn(self) -> bool {
+        self.layers != Layers::Whole
     }
 
     /// The same step, named after the face that notation uses for it.
@@ -134,7 +147,8 @@ impl Step {
         self
     }
 
-    fn inverse(mut self) -> Self {
+    /// The step that undoes this one.
+    pub fn inverse(mut self) -> Self {
         self.quarters = (4 - self.quarters) % 4;
         self
     }
@@ -174,7 +188,7 @@ pub fn as_reported(recorded: &[Recorded]) -> Vec<Step> {
     recorded
         .iter()
         .map(|&Recorded { at, action }| match action {
-            Action::Turn(mv) => Step { layers: Layers::Face, face: mv.face, quarters: if mv.prime { 3 } else { 1 }, at },
+            Action::Turn(mv) => Step::new(Layers::Face, mv.face, if mv.prime { 3 } else { 1 }, at),
             Action::Rotation(rotation) => Step::rotation(rotation, at),
         })
         .collect()
@@ -196,7 +210,7 @@ pub fn simplify(recorded: &[Recorded]) -> Vec<Step> {
         match action {
             Action::Turn(mv) => {
                 let quarters = if mv.prime { 3 } else { 1 };
-                steps.push(Some(Step { layers: Layers::Face, face: mv.face, quarters, at }));
+                steps.push(Some(Step::new(Layers::Face, mv.face, quarters, at)));
             }
             Action::Rotation(rotation) => {
                 let quarter = Step::rotation(Rotation::new(rotation.axis, if rotation.quarters == 3 { 3 } else { 1 }), at);
@@ -301,7 +315,9 @@ fn absorb_rotation(steps: &mut [Option<Step>], index: usize) -> bool {
         None => (Layers::Wide, opposite(turn.face)),
     };
     let quarters = if face == rotation.face { rotation.quarters } else { 4 - rotation.quarters };
-    steps[first] = Some(Step { layers, face, quarters, at: turn.at }.named());
+    // It lasted as long as its turns did. When the gyro noticed is no part of that.
+    let until = second.map_or(turn.until, |second| turn.until.max(steps[second].unwrap().until));
+    steps[first] = Some(Step { layers, face, quarters, at: turn.at, until }.named());
     steps[index] = None;
     if let Some(second) = second {
         steps[second] = None;
@@ -327,9 +343,11 @@ fn merge(steps: Vec<Step>) -> Vec<Step> {
             }
             if step.layers == Layers::Whole {
                 step.quarters = (step.quarters + other.quarters) % 4;
+                step.until = step.until.max(other.until);
                 *slot = None;
             } else if step.quarters == other.quarters && step.quarters != 2 {
                 step.quarters = 2;
+                step.until = step.until.max(other.until);
                 *slot = None;
                 break;
             } else {
@@ -368,7 +386,7 @@ fn opposite(face: Face) -> Face {
 
 /// The four faces around `face`, each followed by where a clockwise quarter
 /// turn of the whole cube about `face` takes it.
-fn ring(face: Face) -> [Face; 4] {
+pub(crate) fn ring(face: Face) -> [Face; 4] {
     use Face::*;
     match face {
         R => [F, U, B, D],
@@ -383,6 +401,7 @@ fn ring(face: Face) -> [Face; 4] {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::stickers::Stickers;
 
     fn ms(ms: u64) -> Duration {
         Duration::from_millis(ms)
@@ -422,88 +441,20 @@ mod tests {
         notation(&simplify(&recorded(text)))
     }
 
-    /// A cube made of stickers in space, turned by geometry alone. It knows
-    /// nothing of the identities `simplify` relies on, which is what makes it
-    /// a fair judge of them. Axes: x right, y up, z towards the solver.
-    #[derive(Clone, PartialEq, Debug)]
-    struct Model(Vec<([i8; 3], [i8; 3], usize)>);
-
-    impl Model {
-        fn solved() -> Self {
-            let mut stickers = Vec::new();
-            for (colour, normal) in Face::ALL.map(normal).into_iter().enumerate() {
-                for a in -1..=1 {
-                    for b in -1..=1 {
-                        // The nine places on this face: fill the two coordinates the normal leaves free.
-                        let mut free = [a, b].into_iter();
-                        let place = normal.map(|n| if n == 0 { free.next().unwrap() } else { n });
-                        stickers.push((place, normal, colour));
-                    }
-                }
-            }
-            Self(stickers)
-        }
-
-        fn apply(&mut self, step: Step) {
-            let normal = normal(step.face);
-            let along = normal.iter().position(|&n| n != 0).unwrap();
-            let sign = normal[along];
-            // A clockwise quarter turn seen from outside the face.
-            let turn = |[x, y, z]: [i8; 3]| match (along, sign) {
-                (0, 1) => [x, z, -y],
-                (0, _) => [x, -z, y],
-                (1, 1) => [-z, y, x],
-                (1, _) => [z, y, -x],
-                (_, 1) => [y, -x, z],
-                (_, _) => [-y, x, z],
-            };
-            for _ in 0..step.quarters {
-                for (place, facing, _) in &mut self.0 {
-                    let depth = place[along] * sign;
-                    let moves = match step.layers {
-                        Layers::Face => depth == 1,
-                        Layers::Wide => depth >= 0,
-                        Layers::Slice => depth == 0,
-                        Layers::Whole => true,
-                    };
-                    if moves {
-                        (*place, *facing) = (turn(*place), turn(*facing));
-                    }
-                }
-            }
-        }
-
-        fn after(steps: &[Step]) -> Self {
-            let mut model = Self::solved();
-            steps.iter().for_each(|&step| model.apply(step));
-            model.0.sort();
-            model
-        }
-    }
-
-    fn normal(face: Face) -> [i8; 3] {
-        match face {
-            Face::R => [1, 0, 0],
-            Face::L => [-1, 0, 0],
-            Face::U => [0, 1, 0],
-            Face::D => [0, -1, 0],
-            Face::F => [0, 0, 1],
-            Face::B => [0, 0, -1],
-        }
+    /// Where a solved cube ends up. [`Stickers`] turns by geometry alone and
+    /// knows nothing of the identities `simplify` relies on, which is what
+    /// makes it a fair judge of them.
+    fn after(steps: &[Step]) -> Stickers {
+        let mut cube = Stickers::solved();
+        steps.iter().for_each(|&step| cube.apply(step));
+        cube
     }
 
     #[test]
-    fn the_model_turns_the_way_notation_says() {
-        // R takes the front stickers of the right column to the top.
-        let mut model = Model::solved();
-        model.apply(Step { layers: Layers::Face, face: Face::R, quarters: 1, at: Duration::ZERO });
-        let front = Face::ALL.iter().position(|&face| face == Face::F).unwrap();
-        assert!(model.0.contains(&([1, 1, 0], [0, 1, 0], front)));
-        // Four of anything is nothing, and the textbook identities hold.
+    fn the_identities_behind_the_rewriting_hold() {
         for text in ["R R R R", "x x x x", "R L' x' R L' x' R L' x' R L' x'"] {
-            assert_eq!(Model::after(&as_reported(&recorded(text))), Model::after(&[]), "{text}");
+            assert_eq!(after(&as_reported(&recorded(text))), after(&[]), "{text}");
         }
-        let step = |layers, face, quarters| Step { layers, face, quarters, at: Duration::ZERO };
         for (text, layers, face, quarters) in [
             ("R L' x'", Layers::Slice, Face::L, 1), // M
             ("U D' y'", Layers::Slice, Face::D, 1), // E
@@ -512,8 +463,25 @@ mod tests {
             ("U y'", Layers::Wide, Face::D, 1),     // d
             ("F z'", Layers::Wide, Face::B, 1),     // b
         ] {
-            assert_eq!(Model::after(&as_reported(&recorded(text))), Model::after(&[step(layers, face, quarters)]), "{text}");
+            let step = Step::new(layers, face, quarters, Duration::ZERO);
+            assert_eq!(after(&as_reported(&recorded(text))), after(&[step]), "{text}");
         }
+    }
+
+    #[test]
+    fn a_step_lasts_from_its_first_turn_to_its_last() {
+        let spans = |text: &str| -> Vec<(u64, u64)> {
+            simplify(&recorded(text)).iter().map(|step| (step.at.as_millis() as u64, step.until.as_millis() as u64)).collect()
+        };
+        assert_eq!(spans("R U"), [(100, 100), (200, 200)]);
+        assert_eq!(spans("U U@70"), [(100, 170)]);
+        // A slice: its two turns, not the rotation the gyro adds later.
+        assert_eq!(spans("R L'@20 x'@60"), [(100, 120)]);
+        assert_eq!(spans("L x@60 U"), [(100, 100), (260, 260)]);
+        // M2: four turns.
+        assert_eq!(spans("L R'@20 L@40 R'@20 x@30 x@50"), [(100, 180)]);
+        // A half turn made around a turn of the opposite face.
+        assert_eq!(spans("L R L"), [(100, 300), (200, 200)]);
     }
 
     #[test]
@@ -654,8 +622,8 @@ mod tests {
                 .collect();
             let simple = simplify(&events);
             assert_eq!(
-                Model::after(&simple),
-                Model::after(&as_reported(&events)),
+                after(&simple),
+                after(&as_reported(&events)),
                 "round {round}: {} became {}",
                 notation(&as_reported(&events)),
                 notation(&simple)
@@ -679,7 +647,7 @@ mod tests {
 
     #[test]
     fn steps_are_written_in_standard_notation() {
-        let step = |layers, face, quarters| Step { layers, face, quarters, at: Duration::ZERO }.to_string();
+        let step = |layers, face, quarters| Step::new(layers, face, quarters, Duration::ZERO).to_string();
         assert_eq!(step(Layers::Face, Face::B, 3), "B'");
         assert_eq!(step(Layers::Wide, Face::F, 2), "f2");
         assert_eq!(step(Layers::Slice, Face::L, 1), "M");

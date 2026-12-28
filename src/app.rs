@@ -9,6 +9,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
 use std::time::{Duration, Instant, SystemTime};
 
+use cube::analysis::{self, Analysis, Method};
 use cube::ble::{self, Control, LinkEvent};
 use cube::gan::CubeEvent;
 use cube::guide::{Guide, Stage};
@@ -294,6 +295,10 @@ fn solve_details(ui: &mut egui::Ui, solve: &Solve, deleting: bool) -> Option<Det
             ui.colored_label(AMBER, "Some moves were lost on the way from the cube, so this is incomplete.");
         }
 
+        ui.add_space(6.0);
+        ui.weak("Analysis");
+        analysis_tree(ui, solve.analysis());
+
         ui.add_space(8.0);
         ui.horizontal(|ui| {
             if deleting {
@@ -310,6 +315,72 @@ fn solve_details(ui: &mut egui::Ui, solve: &Solve, deleting: bool) -> Option<Det
         });
     });
     action
+}
+
+/// A solve broken down into the stages of its method, as a tree: each stage
+/// with how long it took and how many turns, and under the stages that have
+/// no smaller parts, the turns themselves.
+fn analysis_tree(ui: &mut egui::Ui, analysis: &Analysis) {
+    if analysis.method == Method::Unknown {
+        ui.horizontal_wrapped(|ui| {
+            ui.label(analysis.method.name());
+            ui.weak(&analysis.note);
+        });
+        return;
+    }
+    ui.horizontal(|ui| {
+        ui.label(analysis.method.name());
+        ui.weak(&analysis.note);
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| ui.weak(stage_columns("time", "turns")));
+    });
+    for stage in &analysis.phases {
+        stage_rows(ui, stage);
+    }
+}
+
+/// The two figures at the right-hand end of a stage's line, in columns.
+fn stage_columns(time: &str, turns: &str) -> egui::RichText {
+    egui::RichText::new(format!("{time:>7}{turns:>6}")).monospace()
+}
+
+fn stage_rows(ui: &mut egui::Ui, stage: &analysis::Phase) {
+    let line = |ui: &mut egui::Ui| {
+        ui.label(&stage.name);
+        if let Some(detail) = &stage.detail {
+            ui.weak(detail);
+        }
+        if stage.status == analysis::Status::Unfinished {
+            ui.colored_label(AMBER, "not finished");
+        }
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| match stage.status {
+            analysis::Status::Skipped => ui.weak("skipped"),
+            analysis::Status::Done | analysis::Status::Unfinished => {
+                // No count where there is nothing to count: waiting, or reaching for the timer.
+                let turns = if stage.steps.is_empty() { "-".to_owned() } else { stage.turns().to_string() };
+                ui.label(stage_columns(&format_time(stage.time()), &turns))
+            }
+        });
+    };
+    // A stage with parts folds away; one without starts where the name of
+    // one that folds does, past the arrow.
+    let indent = ui.spacing().indent;
+    if !stage.parts.is_empty() {
+        let id = ui.make_persistent_id(("stage", &stage.name));
+        egui::collapsing_header::CollapsingState::load_with_default_open(ui.ctx(), id, true)
+            .show_header(ui, line)
+            .body(|ui| stage.parts.iter().for_each(|part| stage_rows(ui, part)));
+        return;
+    }
+    ui.horizontal(|ui| {
+        ui.add_space(indent);
+        line(ui);
+    });
+    if !stage.steps.is_empty() {
+        ui.horizontal(|ui| {
+            ui.add_space(indent);
+            ui.vertical(|ui| ui.label(egui::RichText::new(solution::notation(&stage.steps)).font(egui::FontId::monospace(11.0)).weak()));
+        });
+    }
 }
 
 pub struct App {
@@ -748,7 +819,7 @@ impl App {
                     let (solve, open) = (&solves[index], open_place == Some(place));
                     let average = |averages: &[Option<Average>]| averages.get(index).copied().flatten();
                     let row = times_row(index + 1, solve, average(&stats.ao5), average(&stats.ao12), open, ui.visuals());
-                    let hint = if open { "Hide the scramble and solution" } else { "Show the scramble and solution" };
+                    let hint = if open { "Hide the scramble, solution and analysis" } else { "Show the scramble, solution and analysis" };
                     let row_top = ui.cursor().top();
                     let row = ui.add(egui::Label::new(row).selectable(false).sense(egui::Sense::click()));
                     if row.on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text(hint).clicked() {

@@ -5,8 +5,10 @@
 //! It is told what happened and when (a key, a turn of the cube) and decides
 //! what that means. It reads no clock and touches no hardware itself.
 
+use std::sync::OnceLock;
 use std::time::{Duration, Instant, SystemTime};
 
+use crate::analysis::{self, Analysis};
 use crate::guide::Guide;
 use crate::moves::Move;
 use crate::orientation::{Orientation, Rotation};
@@ -54,6 +56,8 @@ pub struct Solve {
     /// after it. `None` without a cube.
     at_stop: Option<CubeState>,
     at_rest: Option<CubeState>,
+    /// Worked out the first time it is asked for.
+    analysis: OnceLock<Analysis>,
 }
 
 /// What of a solve is kept when it is stored. The rest is worked out again.
@@ -73,6 +77,11 @@ pub struct SolveRecord {
 impl Solve {
     pub fn outcome(&self) -> Outcome {
         penalty::outcome(self.time, &self.problems)
+    }
+
+    /// The solve broken down into the stages of its method.
+    pub fn analysis(&self) -> &Analysis {
+        self.analysis.get_or_init(|| analysis::analyse(self))
     }
 
     pub fn record(&self) -> SolveRecord {
@@ -103,6 +112,7 @@ impl Solve {
             start_problems: Vec::new(),
             at_stop: None,
             at_rest: None,
+            analysis: OnceLock::new(),
         };
         solve.write_solution();
         solve
@@ -118,6 +128,8 @@ impl Solve {
     }
 
     fn write_solution(&mut self) {
+        // It was read from the solution and the problems as they stood.
+        self.analysis = OnceLock::new();
         self.solution.clear();
         if !self.events.is_empty() {
             self.solution = solution::inspection(self.picked_up.iter().copied());
@@ -368,6 +380,7 @@ impl Session {
             start_problems,
             at_stop: self.cube,
             at_rest: self.cube,
+            analysis: OnceLock::new(),
         };
         solve.judge();
         self.solves.push(solve);
