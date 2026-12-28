@@ -83,8 +83,18 @@ impl Phase {
 
     /// How many turns it took. Rotations of the whole cube are not turns.
     pub fn turns(&self) -> usize {
-        self.steps.iter().filter(|step| step.is_turn()).count()
+        solution::turns(&self.steps)
     }
+
+    /// Turns a second, over the whole of it: the looking as well as the turning.
+    pub fn tps(&self) -> Option<f32> {
+        tps(self.turns(), self.time())
+    }
+}
+
+/// Turns a second. `None` where there is nothing to go by: no turns, or no time.
+pub fn tps(turns: usize, time: Duration) -> Option<f32> {
+    (turns > 0 && !time.is_zero()).then_some(turns as f32 / time.as_secs_f32())
 }
 
 /// The name of the colour that starts on `face`: white on top, green in front.
@@ -562,6 +572,12 @@ mod tests {
         // The rotation before the second pair is not a turn.
         assert_eq!(f2l.parts.iter().map(Phase::turns).collect::<Vec<_>>(), [4, 4, 3, 4]);
         assert_eq!(f2l.turns(), 15);
+        // Fifteen turns in 1.6 seconds, the pauses between pairs included.
+        assert_eq!(f2l.tps(), Some(15.0 / 1.6));
+        assert_eq!(f2l.parts[2].tps(), Some(3.0 / 0.3));
+        // Nothing is turned while reaching for the timer.
+        assert_eq!(analysis.phases[4].tps(), None);
+        assert_eq!((tps(10, Duration::ZERO), tps(0, ms(500)), tps(3, ms(1500))), (None, None, Some(2.0)));
     }
 
     #[test]

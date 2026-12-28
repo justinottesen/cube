@@ -172,6 +172,12 @@ impl fmt::Display for Step {
     }
 }
 
+/// How many of these steps are turns. Rotations of the whole cube are not,
+/// and a half turn, a slice or a wide turn is one, as it is one to write.
+pub fn turns(steps: &[Step]) -> usize {
+    steps.iter().filter(|step| step.is_turn()).count()
+}
+
 /// Steps as one line of notation: `R U2 M' x`.
 pub fn notation(steps: &[Step]) -> String {
     steps.iter().map(Step::to_string).collect::<Vec<_>>().join(" ")
@@ -643,6 +649,15 @@ mod tests {
         for text in ["", "R2", "M", "x3", "r", "R' "] {
             assert_eq!(Action::parse(text), None, "{text:?}");
         }
+    }
+
+    #[test]
+    fn turns_are_counted_as_written() {
+        let step = |layers, quarters| Step::new(layers, Face::R, quarters, Duration::ZERO);
+        // x R R2 r M y': a half turn, a wide turn and a slice are one turn each.
+        let steps = [(Layers::Whole, 1), (Layers::Face, 1), (Layers::Face, 2), (Layers::Wide, 1), (Layers::Slice, 1), (Layers::Whole, 3)];
+        assert_eq!(turns(&steps.map(|(layers, quarters)| step(layers, quarters))), 4);
+        assert_eq!(turns(&[]), 0);
     }
 
     #[test]

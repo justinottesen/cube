@@ -52,7 +52,7 @@ const SCREENSHOT_AFTER: Duration = Duration::from_secs(8);
 const FRAME_TIME: Duration = Duration::from_millis(8);
 /// Width of the list of times down the left, and of a solve's details down the right.
 const TIMES_WIDTH: f32 = 310.0;
-const DETAILS_WIDTH: f32 = 370.0;
+const DETAILS_WIDTH: f32 = 400.0;
 /// Size of the timer's digits, room allowing.
 const CLOCK_SIZE: f32 = 84.0;
 /// Size of the scramble's letters.
@@ -332,7 +332,7 @@ fn solve_details(ui: &mut egui::Ui, solve: &Solve, deleting: bool, replay: Optio
 
     ui.add_space(6.0);
     ui.weak("Analysis");
-    if let Some(seek) = analysis_tree(ui, solve.analysis(), shown) {
+    if let Some(seek) = analysis_tree(ui, solve, shown) {
         action = Some(DetailsAction::Show(seek));
     }
 
@@ -384,28 +384,55 @@ fn step_links(ui: &mut egui::Ui, steps: &[Step], first: usize, shown: Shown, siz
 }
 
 /// A solve broken down into the stages of its method, as a tree: each stage
-/// with how long it took and how many turns, and under the stages that have
-/// no smaller parts, the turns themselves. Returns where in the replay was
+/// with how long it took, how many turns and how many turns a second, and
+/// under the stages that have no smaller parts, the turns themselves. Then
+/// the same figures for the whole solve. Returns where in the replay was
 /// asked for, by clicking a stage or a turn.
-fn analysis_tree(ui: &mut egui::Ui, analysis: &Analysis, shown: Shown) -> Option<Seek> {
-    if analysis.method == Method::Unknown {
+fn analysis_tree(ui: &mut egui::Ui, solve: &Solve, shown: Shown) -> Option<Seek> {
+    let analysis = solve.analysis();
+    let known = analysis.method != Method::Unknown;
+    let headings = |ui: &mut egui::Ui| {
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| ui.weak(stage_columns("time", "turns", "tps")));
+    };
+    if known {
+        ui.horizontal(|ui| {
+            ui.label(analysis.method.name());
+            ui.weak(&analysis.note);
+            headings(ui);
+        });
+    } else {
         ui.horizontal_wrapped(|ui| {
             ui.label(analysis.method.name());
             ui.weak(&analysis.note);
         });
-        return None;
+        if solve.solution.is_empty() {
+            return None;
+        }
+        // The figures for the whole solve need no method.
+        ui.horizontal(headings);
     }
+    let seek = analysis.phases.iter().fold(None, |seek, stage| stage_rows(ui, stage, shown).or(seek));
+
+    let turns = solution::turns(&solve.solution);
     ui.horizontal(|ui| {
-        ui.label(analysis.method.name());
-        ui.weak(&analysis.note);
-        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| ui.weak(stage_columns("time", "turns")));
+        // Under the stages' names, which start past the arrow that folds them.
+        ui.add_space(if known { ui.spacing().indent } else { 0.0 });
+        ui.label("Total");
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            ui.label(stage_columns(&format_time(solve.time), &turns.to_string(), &tps_text(analysis::tps(turns, solve.time))));
+        });
     });
-    analysis.phases.iter().fold(None, |seek, stage| stage_rows(ui, stage, shown).or(seek))
+    seek
 }
 
-/// The two figures at the right-hand end of a stage's line, in columns.
-fn stage_columns(time: &str, turns: &str) -> egui::RichText {
-    egui::RichText::new(format!("{time:>7}{turns:>6}")).monospace()
+/// The figures at the right-hand end of a stage's line, in columns.
+fn stage_columns(time: &str, turns: &str, tps: &str) -> egui::RichText {
+    egui::RichText::new(format!("{time:>7}{turns:>6}{tps:>6}")).monospace()
+}
+
+/// Turns a second, to a tenth.
+fn tps_text(tps: Option<f32>) -> String {
+    tps.map_or("-".to_owned(), |tps| format!("{tps:.1}"))
 }
 
 fn stage_rows(ui: &mut egui::Ui, stage: &analysis::Phase, shown: Shown) -> Option<Seek> {
@@ -432,7 +459,7 @@ fn stage_rows(ui: &mut egui::Ui, stage: &analysis::Phase, shown: Shown) -> Optio
             analysis::Status::Done | analysis::Status::Unfinished => {
                 // No count where there is nothing to count: waiting, or reaching for the timer.
                 let turns = if stage.steps.is_empty() { "-".to_owned() } else { stage.turns().to_string() };
-                ui.label(stage_columns(&format_time(stage.time()), &turns))
+                ui.label(stage_columns(&format_time(stage.time()), &turns, &tps_text(stage.tps())))
             }
         });
         clicked
@@ -971,26 +998,40 @@ impl App {
         }
     }
 
-    /// The session's figures: its best single, its best averages, its mean.
+    /// The session's figures: the single and the averages as they stand
+    /// now, beside the best there has been of each, and the mean of it all.
     fn stats_block(&self, ui: &mut egui::Ui) {
-        let time = |time: Option<Duration>| egui::RichText::new(time.map_or("-".to_owned(), format_time)).monospace();
-        let (stats, solves) = (self.book.stats(), self.book.session.solves().len());
+        let (stats, solves) = (self.book.stats(), self.book.session.solves());
+        // In columns the width of the longest time: `1:23.45+`.
+        let cell = |text: String| egui::RichText::new(format!("{text:>8}")).monospace();
+        let or_none = |text: Option<String>| text.unwrap_or("-".to_owned());
+        let latest = |averages: &[Option<Average>]| averages.last().copied().flatten().map(|average| average.to_string());
         egui::Grid::new("stats").num_columns(3).spacing([14.0, 3.0]).show(ui, |ui| {
-            for (name, value) in [("Best", stats.best), ("Best ao5", stats.best_ao5), ("Best ao12", stats.best_ao12)] {
+            ui.label("");
+            ui.label(cell("current".to_owned()).weak());
+            ui.label(cell("best".to_owned()).weak());
+            ui.end_row();
+            for (name, current, best) in [
+                ("Single", solves.last().map(|solve| solve.outcome().to_string()), stats.best),
+                ("ao5", latest(&stats.ao5), stats.best_ao5),
+                ("ao12", latest(&stats.ao12), stats.best_ao12),
+            ] {
                 ui.weak(name);
-                ui.label(time(value));
+                ui.label(cell(or_none(current)));
+                ui.label(cell(or_none(best.map(format_time))));
                 ui.end_row();
             }
-            ui.weak("Average");
-            ui.label(time(stats.mean));
+        });
+        ui.horizontal(|ui| {
+            ui.weak("Mean");
+            ui.label(egui::RichText::new(or_none(stats.mean.map(format_time))).monospace());
             // The mean has no place for a DNF, so say how many solves it speaks for.
-            ui.weak(match (stats.counted, solves) {
+            ui.weak(match (stats.counted, solves.len()) {
                 (_, 0) => "no solves yet".to_owned(),
                 (1, 1) => "of 1 solve".to_owned(),
                 (counted, solves) if counted == solves => format!("of {solves} solves"),
                 (counted, solves) => format!("of {counted}; {} DNF", solves - counted),
             });
-            ui.end_row();
         });
     }
 
