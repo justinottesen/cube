@@ -3,6 +3,7 @@
 
 pub mod analysis;
 pub mod ble;
+pub mod cases;
 pub mod gan;
 pub mod guide;
 pub mod logbook;

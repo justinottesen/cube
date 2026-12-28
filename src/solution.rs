@@ -147,6 +147,36 @@ impl Step {
         self
     }
 
+    /// Reads one written step, as [`Step`] writes them and as they are
+    /// written by hand: `R`, `u'`, `Uw2`, `M2'`, `x`. It is made at no time.
+    pub fn parse(word: &str) -> Option<Self> {
+        let mut letters = word.chars();
+        let letter = letters.next()?;
+        let face = |letter: char| Face::ALL.into_iter().find(|face| face.letter() == letter.to_ascii_uppercase());
+        let (layers, face) = match letter {
+            'M' => (Layers::Slice, Face::L),
+            'E' => (Layers::Slice, Face::D),
+            'S' => (Layers::Slice, Face::F),
+            'x' => (Layers::Whole, Face::R),
+            'y' => (Layers::Whole, Face::U),
+            'z' => (Layers::Whole, Face::F),
+            letter if letter.is_ascii_lowercase() => (Layers::Wide, face(letter)?),
+            letter => (Layers::Face, face(letter)?),
+        };
+        let rest = letters.as_str();
+        let (layers, rest) = match rest.strip_prefix('w') {
+            Some(rest) if layers == Layers::Face => (Layers::Wide, rest),
+            _ => (layers, rest),
+        };
+        let quarters = match rest {
+            "" => 1,
+            "2" | "2'" => 2,
+            "'" => 3,
+            _ => return None,
+        };
+        Some(Self::new(layers, face, quarters, Duration::ZERO))
+    }
+
     /// The step that undoes this one.
     pub fn inverse(mut self) -> Self {
         self.quarters = (4 - self.quarters) % 4;
@@ -181,6 +211,11 @@ pub fn turns(steps: &[Step]) -> usize {
 /// Steps as one line of notation: `R U2 M' x`.
 pub fn notation(steps: &[Step]) -> String {
     steps.iter().map(Step::to_string).collect::<Vec<_>>().join(" ")
+}
+
+/// Reads a line of notation. `None` if any word of it is not a step.
+pub fn parse(text: &str) -> Option<Vec<Step>> {
+    text.split_whitespace().map(Step::parse).collect()
 }
 
 /// The rotations that bring a cube from the scrambling position to how it
@@ -648,6 +683,17 @@ mod tests {
         assert_eq!(Action::parse("y2"), Some(Action::Rotation(Rotation::new(Axis::Y, 2))));
         for text in ["", "R2", "M", "x3", "r", "R' "] {
             assert_eq!(Action::parse(text), None, "{text:?}");
+        }
+    }
+
+    #[test]
+    fn notation_reads_back_as_written() {
+        let text = "R U2 F' r u' M E2 S' x y2 z' D L B d l2 b f";
+        assert_eq!(notation(&parse(text).unwrap()), text);
+        assert_eq!(notation(&parse("  Rw Uw2  M2' R2'\n Fw' ").unwrap()), "r u2 M2 R2 f'");
+        assert_eq!(parse(""), Some(Vec::new()));
+        for bad in ["R3", "Q", "R U''", "xw", "Mw", "(R U)", "R'2"] {
+            assert_eq!(parse(bad), None, "{bad}");
         }
     }
 

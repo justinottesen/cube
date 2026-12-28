@@ -451,6 +451,9 @@ fn stage_rows(ui: &mut egui::Ui, stage: &analysis::Phase, shown: Shown) -> Optio
         if let Some(detail) = &stage.detail {
             ui.weak(detail);
         }
+        if let Some(case) = case_text(stage) {
+            ui.label(case).on_hover_text("The case this stage had to deal with");
+        }
         if stage.status == analysis::Status::Unfinished {
             ui.colored_label(AMBER, "not finished");
         }
@@ -490,6 +493,13 @@ fn stage_rows(ui: &mut egui::Ui, stage: &analysis::Phase, shown: Shown) -> Optio
         });
     }
     seek.inner
+}
+
+/// A stage's case as it reads after the stage's name: `37` after `OLL`,
+/// but `F2L 12` after `Pair 1`.
+fn case_text(stage: &analysis::Phase) -> Option<String> {
+    let case = stage.case?;
+    Some(if stage.name == case.set().name() { case.short() } else { case.to_string() })
 }
 
 /// What is drawn on a button that moves a replay.
@@ -545,9 +555,9 @@ fn stage_at(analysis: &Analysis, at: Duration) -> Option<String> {
     let holding = |stages: &[analysis::Phase]| -> Option<usize> {
         stages.iter().position(|stage| stage.status != analysis::Status::Skipped && stage.start <= at && at < stage.end)
     };
-    let name = |stage: &analysis::Phase| match &stage.detail {
-        Some(detail) => format!("{} {detail}", stage.name),
-        None => stage.name.clone(),
+    let name = |stage: &analysis::Phase| {
+        let rest = [stage.detail.clone(), case_text(stage)];
+        std::iter::once(stage.name.clone()).chain(rest.into_iter().flatten()).collect::<Vec<_>>().join(" ")
     };
     let stage = &analysis.phases[holding(&analysis.phases)?];
     Some(match holding(&stage.parts) {

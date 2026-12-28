@@ -17,6 +17,7 @@
 use std::cmp::Reverse;
 use std::time::Duration;
 
+use crate::cases::{self, Case};
 use crate::moves::Face;
 use crate::penalty::Problem;
 use crate::session::{LATE_ARRIVAL, Solve};
@@ -64,6 +65,9 @@ pub struct Phase {
     pub name: String,
     /// Which one, where there are several alike: a pair's colours.
     pub detail: Option<String>,
+    /// The case it had to deal with, if it is a stage whose cases have names
+    /// and this was one of them.
+    pub case: Option<Case>,
     pub status: Status,
     /// Since the start of the solve.
     pub start: Duration,
@@ -196,11 +200,23 @@ impl<'a> Timeline<'a> {
         self.steps.len()
     }
 
+    /// The cube halfway through step `index`, if that is a half turn: gone
+    /// round one way or the other, which the step no longer tells.
+    fn halfway(&self, index: usize) -> impl Iterator<Item = Stickers> {
+        let step = self.steps[index];
+        [1, 3].into_iter().filter(move |_| step.quarters == 2).map(move |quarters| {
+            let mut cube = self.states[index].clone();
+            cube.apply(Step { quarters, ..step });
+            cube
+        })
+    }
+
     /// The stage made of steps `from..to`.
     fn span(&self, name: &str, from: usize, to: usize) -> Phase {
         Phase {
             name: name.to_owned(),
             detail: None,
+            case: None,
             status: Status::Done,
             start: self.ends[from],
             end: self.ends[to],
@@ -353,7 +369,20 @@ fn cfop(line: &Timeline) -> Result<(Face, Vec<Phase>), &'static str> {
             let slot = (0..4).find(|slot| look.slots[*slot] && !credited.contains(slot)).expect("more home than counted");
             credited.push(slot);
             let detail = Some(slot_name(colour, slot));
-            pairs.push(Phase { detail, ..line.span(&format!("Pair {}", pairs.len() + 1), from, at) });
+            // The case is how the pair lay when it was first free to go in:
+            // at once, unless a piece of it had to be got out of another
+            // pair's slot first, which leaves the rest as it was.
+            let named = |cube: &Stickers, look: &Look| {
+                let settled = look.cross && credited.iter().all(|&done| done == slot || look.slots[done]);
+                settled.then(|| cases::f2l(cube, colour, slot)).flatten()
+            };
+            let case = (from..at).find_map(|then| {
+                // Getting it out and putting it in can share a turn, which
+                // is then written as one: R U' R' and R' U R as R U' R2 U R.
+                let halfway = || line.halfway(then).find_map(|cube| named(&cube, &Look::of(&cube, colour)));
+                named(&line.states[then], &looks[then]).or_else(halfway)
+            });
+            pairs.push(Phase { detail, case, ..line.span(&format!("Pair {}", pairs.len() + 1), from, at) });
             from = at;
         }
     }
@@ -370,17 +399,22 @@ fn cfop(line: &Timeline) -> Result<(Face, Vec<Phase>), &'static str> {
 
     // Orienting the last layer: until its top is one colour again with the
     // first two layers in place. In two looks if the edges were done first.
+    let oll_case = |at: usize| cases::oll(&line.states[at], colour);
+    let pll_case = |at: usize| cases::pll(&line.states[at], colour);
     let Some(oll_at) = (f2l_at..=line.len()).find(|&at| looks[at].oriented()) else {
-        phases.push(line.rest("OLL", f2l_at, Status::Unfinished));
+        phases.push(Phase { case: oll_case(f2l_at), ..line.rest("OLL", f2l_at, Status::Unfinished) });
         return Ok((colour, phases));
     };
     if oll_at == f2l_at {
         phases.push(line.skipped("OLL", oll_at));
     } else {
-        let mut oll = line.span("OLL", f2l_at, oll_at);
+        // The case is the one met, in however many looks it was dealt with.
+        let mut oll = Phase { case: oll_case(f2l_at), ..line.span("OLL", f2l_at, oll_at) };
         let edges_at = (f2l_at + 1..oll_at).find(|&at| looks[at].f2l() && looks[at].edges_up);
         if let Some(edges_at) = edges_at.filter(|_| !looks[f2l_at].edges_up) {
-            oll.parts = vec![line.span("Edges", f2l_at, edges_at), line.span("Corners", edges_at, oll_at)];
+            // The second look is at a case of its own.
+            let corners = Phase { case: oll_case(edges_at), ..line.span("Corners", edges_at, oll_at) };
+            oll.parts = vec![line.span("Edges", f2l_at, edges_at), corners];
         }
         phases.push(oll);
     }
@@ -389,10 +423,11 @@ fn cfop(line: &Timeline) -> Result<(Face, Vec<Phase>), &'static str> {
     // included. In two looks if the corners were done first.
     let solved_at = (oll_at..=line.len()).find(|&at| line.states[at].is_solved());
     let pll = |until: usize| {
-        let mut pll = line.span("PLL", oll_at, until);
+        let mut pll = Phase { case: pll_case(oll_at), ..line.span("PLL", oll_at, until) };
         let corners_at = (oll_at + 1..until).find(|&at| looks[at].oriented() && looks[at].corners_placed);
         if let Some(corners_at) = corners_at.filter(|&at| !looks[oll_at].corners_placed && !looks[at].sides_whole) {
-            pll.parts = vec![line.span("Corners", oll_at, corners_at), line.span("Edges", corners_at, until)];
+            let edges = Phase { case: pll_case(corners_at), ..line.span("Edges", corners_at, until) };
+            pll.parts = vec![line.span("Corners", oll_at, corners_at), edges];
         }
         pll
     };
@@ -412,7 +447,7 @@ fn cfop(line: &Timeline) -> Result<(Face, Vec<Phase>), &'static str> {
             phases.push(pll(placed_at));
             phases.push(line.rest("AUF", placed_at, Status::Unfinished));
         }
-        (None, None) => phases.push(line.rest("PLL", oll_at, Status::Unfinished)),
+        (None, None) => phases.push(Phase { case: pll_case(oll_at), ..line.rest("PLL", oll_at, Status::Unfinished) }),
     }
 
     if let Some(solved_at) = solved_at {
@@ -578,6 +613,72 @@ mod tests {
         // Nothing is turned while reaching for the timer.
         assert_eq!(analysis.phases[4].tps(), None);
         assert_eq!((tps(10, Duration::ZERO), tps(0, ms(500)), tps(3, ms(1500))), (None, None, Some(2.0)));
+    }
+
+    /// The cases of these stages, as they are written: `F2L 1`, `PLL T`.
+    fn cases_of(phases: &[Phase]) -> Vec<String> {
+        phases.iter().map(|phase| phase.case.map_or("-".to_owned(), |case| case.to_string())).collect()
+    }
+
+    #[test]
+    fn the_cases_met_are_named() {
+        let analysis = read_stages(&[CROSS, PAIRS[0], PAIRS[1], PAIRS[2], PAIRS[3], OLL, "U'", T_PERM, "U2"]);
+        assert_eq!(cases_of(&analysis.phases), ["-", "-", "OLL 45", "PLL T", "-"]);
+        // The same way in, whichever slot and however the cube is held.
+        assert_eq!(cases_of(&analysis.phases[1].parts), ["F2L 1", "F2L 1", "F2L 3", "F2L 4"]);
+
+        // Stopped partway, the case is known from the moment it is met.
+        let whole = steps(&[CROSS, PAIRS[0], PAIRS[1], PAIRS[2], PAIRS[3], OLL, T_PERM, "U"].join(" "));
+        let start = start_for(&Stickers::solved(), &whole);
+        let stopped_after = |count: usize| read(&start, &whole[..count], ms(100 * count as u64 + 300)).phases;
+        assert_eq!(cases_of(&stopped_after(22)), ["-", "-", "OLL 45"]);
+        assert_eq!(cases_of(&stopped_after(27)), ["-", "-", "OLL 45", "PLL T"]);
+        // But not of a pair that never went in: which pair it was is not known.
+        assert_eq!(cases_of(&stopped_after(11)[1].parts), ["F2L 1", "-"]);
+
+        // Nothing to do is no case.
+        let analysis = read_stages(&[CROSS, PAIRS[0], PAIRS[1], PAIRS[2], PAIRS[3], "U2"]);
+        assert_eq!(cases_of(&analysis.phases), ["-", "-", "-", "-", "-", "-"]);
+    }
+
+    #[test]
+    fn each_look_of_two_has_its_own_case() {
+        let f2l = [CROSS, PAIRS[0], PAIRS[1], PAIRS[2], PAIRS[3]];
+        let last_layer = |rest: &[&str]| read_stages(&[&f2l[..], rest].concat()).phases[2..4].to_vec();
+
+        // Edges then corners: the stage has the case that was met, the
+        // second look the one the first left.
+        let stages = last_layer(&["F R U R' U' F'", "U2", SUNE, H_PERM]);
+        assert!(matches!(stages[0].case, Some(Case::Oll(number)) if !(21..=27).contains(&number)), "{:?}", stages[0].case);
+        assert_eq!(cases_of(&stages[0].parts), ["-", "OLL 27"]);
+        assert_eq!(cases_of(&stages), [stages[0].case.unwrap().to_string(), "PLL H".to_owned()]);
+
+        // Corners then edges.
+        let stages = last_layer(&[SUNE, T_PERM, "U", U_PERM, "U'"]);
+        assert_eq!(cases_of(&stages[..1]), ["OLL 27"]);
+        assert!(stages[1].case.is_some_and(|case| case != Case::Pll(cases::Pll::Ua)), "{:?}", stages[1].case);
+        assert_eq!(cases_of(&stages[1].parts), ["-", "PLL Ua"]);
+    }
+
+    #[test]
+    fn a_pair_got_out_of_another_slot_is_named_once_it_is_out() {
+        // The second pair starts put away at the back left, where the last
+        // pair will go, and is taken out before it goes in like the first.
+        let analysis = read_stages(&[CROSS, "R' U R", "L U2 L' U R U' R'", "L' U' L", "U2 L U L'", SUNE, T_PERM]);
+        let pairs = &analysis.phases[1].parts;
+        assert_eq!(pairs.iter().map(|pair| notation(&pair.steps)).collect::<Vec<_>>(), ["R' U R", "L U2 L' U R U' R'", "L' U' L", "U2 L U L'"]);
+        assert_eq!(cases_of(&pairs[1..]), ["F2L 1", "F2L 3", "F2L 4"]);
+        assert!(pairs[0].case.is_some());
+
+        // Taken out with the turn that then puts it in: R U' R' and R' U R,
+        // written as they are recorded, with a half turn in the middle.
+        // Here out of the slot in front of its own, whose pair goes in next.
+        let together = read_stages(&[CROSS, "L' U' L", "U' R U' R2 U R", "U R U' R'", "U2 L U L'", SUNE, T_PERM]);
+        let apart = read_stages(&[CROSS, "L' U' L", "U' R U' R' R' U R", "U R U' R'", "U2 L U L'", SUNE, T_PERM]);
+        assert_eq!(notation(&together.phases[1].parts[1].steps), "U' R U' R2 U R");
+        assert!(together.phases[1].parts[1].case.is_some());
+        assert_eq!(cases_of(&together.phases[1].parts), cases_of(&apart.phases[1].parts));
+        assert_eq!(cases_of(&together.phases[1].parts[2..]), ["F2L 1", "F2L 4"]);
     }
 
     #[test]
