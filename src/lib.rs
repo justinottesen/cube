@@ -1,6 +1,7 @@
 //! Core of the speedcubing app: reading a Bluetooth smart cube as an ordered,
 //! gap-free stream of face turns and whole-cube rotations.
 
+pub mod algorithm;
 pub mod analysis;
 pub mod ble;
 pub mod cases;

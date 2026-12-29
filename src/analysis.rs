@@ -17,6 +17,7 @@
 use std::cmp::Reverse;
 use std::time::Duration;
 
+use crate::algorithm::Algorithm;
 use crate::cases::{self, Case, Set};
 use crate::moves::Face;
 use crate::penalty::Problem;
@@ -53,7 +54,7 @@ pub struct Analysis {
 /// Which way of reading solves this is. Raised whenever a solve may read
 /// differently than it did, so that what is kept of earlier readings is
 /// made again.
-pub const READING: i64 = 1;
+pub const READING: i64 = 2;
 
 /// One time a stage whose cases have names came up in a solve and was dealt
 /// with: what is kept of a solve for looking things up by case.
@@ -69,6 +70,9 @@ pub struct Met {
     pub turns: usize,
     /// As written in the solution.
     pub moves: String,
+    /// What was done about the case, where that can be told: not for a
+    /// skip, nor for a case dealt with in two looks.
+    pub algorithm: Option<Algorithm>,
 }
 
 /// How a case was dealt with.
@@ -95,6 +99,7 @@ impl Analysis {
             time: stage.time(),
             turns: stage.turns(),
             moves: solution::notation(&stage.steps),
+            algorithm: stage.algorithm.clone(),
         };
         let dealt_with = |stage: &&Phase| stage.status == Status::Done && stage.case.is_some();
         let mut met = Vec::new();
@@ -132,6 +137,9 @@ pub struct Phase {
     /// The case it had to deal with, if it is a stage whose cases have names
     /// and this was one of them.
     pub case: Option<Case>,
+    /// What was done about that case, if this stage is all of it: the
+    /// first of two looks is at one case and the second at another.
+    pub algorithm: Option<Algorithm>,
     pub status: Status,
     /// Since the start of the solve.
     pub start: Duration,
@@ -264,15 +272,22 @@ impl<'a> Timeline<'a> {
         self.steps.len()
     }
 
-    /// The cube halfway through step `index`, if that is a half turn: gone
-    /// round one way or the other, which the step no longer tells.
-    fn halfway(&self, index: usize) -> impl Iterator<Item = Stickers> {
+    /// The cube halfway through step `index`, if that is a half turn, and
+    /// the half of it still to come: gone round one way or the other,
+    /// which the step no longer tells.
+    fn halfway(&self, index: usize) -> impl Iterator<Item = (Stickers, Step)> {
         let step = self.steps[index];
         [1, 3].into_iter().filter(move |_| step.quarters == 2).map(move |quarters| {
+            let half = Step { quarters, ..step };
             let mut cube = self.states[index].clone();
-            cube.apply(Step { quarters, ..step });
-            cube
+            cube.apply(half);
+            (cube, half)
         })
+    }
+
+    /// What steps `from..to` did about the case met when they began.
+    fn algorithm(&self, case: Option<Case>, cross: Face, from: usize, to: usize) -> Option<Algorithm> {
+        Algorithm::of(case?, cross, &self.states[from], &self.steps[from..to], [true; 4])
     }
 
     /// The stage made of steps `from..to`.
@@ -281,6 +296,7 @@ impl<'a> Timeline<'a> {
             name: name.to_owned(),
             detail: None,
             case: None,
+            algorithm: None,
             status: Status::Done,
             start: self.ends[from],
             end: self.ends[to],
@@ -440,13 +456,27 @@ fn cfop(line: &Timeline) -> Result<(Face, Vec<Phase>), &'static str> {
                 let settled = look.cross && credited.iter().all(|&done| done == slot || look.slots[done]);
                 settled.then(|| cases::f2l(cube, colour, slot)).flatten()
             };
-            let case = (from..at).find_map(|then| {
+            // What was done about it is everything from then on, leaving
+            // the pairs before it as they were.
+            let keep = std::array::from_fn(|other| credited.contains(&other));
+            let found = (from..at).find_map(|then| {
+                let whole = || {
+                    let case = named(&line.states[then], &looks[then])?;
+                    Some((case, Algorithm::of(case, colour, &line.states[then], &line.steps[then..at], keep)))
+                };
                 // Getting it out and putting it in can share a turn, which
                 // is then written as one: R U' R' and R' U R as R U' R2 U R.
-                let halfway = || line.halfway(then).find_map(|cube| named(&cube, &Look::of(&cube, colour)));
-                named(&line.states[then], &looks[then]).or_else(halfway)
+                let halfway = || {
+                    line.halfway(then).find_map(|(cube, half)| {
+                        let case = named(&cube, &Look::of(&cube, colour))?;
+                        let steps: Vec<Step> = [half].into_iter().chain(line.steps[then + 1..at].iter().copied()).collect();
+                        Some((case, Algorithm::of(case, colour, &cube, &steps, keep)))
+                    })
+                };
+                whole().or_else(halfway)
             });
-            pairs.push(Phase { detail, case, ..line.span(&format!("Pair {}", pairs.len() + 1), from, at) });
+            let (case, algorithm) = found.map_or((None, None), |(case, algorithm)| (Some(case), algorithm));
+            pairs.push(Phase { detail, case, algorithm, ..line.span(&format!("Pair {}", pairs.len() + 1), from, at) });
             from = at;
         }
     }
@@ -477,8 +507,11 @@ fn cfop(line: &Timeline) -> Result<(Face, Vec<Phase>), &'static str> {
         let edges_at = (f2l_at + 1..oll_at).find(|&at| looks[at].f2l() && looks[at].edges_up);
         if let Some(edges_at) = edges_at.filter(|_| !looks[f2l_at].edges_up) {
             // The second look is at a case of its own.
-            let corners = Phase { case: oll_case(edges_at), ..line.span("Corners", edges_at, oll_at) };
+            let case = oll_case(edges_at);
+            let corners = Phase { case, algorithm: line.algorithm(case, colour, edges_at, oll_at), ..line.span("Corners", edges_at, oll_at) };
             oll.parts = vec![line.span("Edges", f2l_at, edges_at), corners];
+        } else {
+            oll.algorithm = line.algorithm(oll.case, colour, f2l_at, oll_at);
         }
         phases.push(oll);
     }
@@ -490,8 +523,11 @@ fn cfop(line: &Timeline) -> Result<(Face, Vec<Phase>), &'static str> {
         let mut pll = Phase { case: pll_case(oll_at), ..line.span("PLL", oll_at, until) };
         let corners_at = (oll_at + 1..until).find(|&at| looks[at].oriented() && looks[at].corners_placed);
         if let Some(corners_at) = corners_at.filter(|&at| !looks[oll_at].corners_placed && !looks[at].sides_whole) {
-            let edges = Phase { case: pll_case(corners_at), ..line.span("Edges", corners_at, until) };
+            let case = pll_case(corners_at);
+            let edges = Phase { case, algorithm: line.algorithm(case, colour, corners_at, until), ..line.span("Edges", corners_at, until) };
             pll.parts = vec![line.span("Corners", oll_at, corners_at), edges];
+        } else {
+            pll.algorithm = line.algorithm(pll.case, colour, oll_at, until);
         }
         pll
     };
@@ -780,6 +816,54 @@ mod tests {
         assert!(together.phases[1].parts[1].case.is_some());
         assert_eq!(cases_of(&together.phases[1].parts), cases_of(&apart.phases[1].parts));
         assert_eq!(cases_of(&together.phases[1].parts[2..]), ["F2L 1", "F2L 4"]);
+    }
+
+    /// What was done in each of these stages, as it was made and as the
+    /// turns it comes to: `-` where there is no telling.
+    fn made_in(phases: &[Phase]) -> Vec<(String, String)> {
+        let none = || ("-".to_owned(), "-".to_owned());
+        phases.iter().map(|phase| phase.algorithm.clone().map_or_else(none, |made| (made.written, made.turns))).collect()
+    }
+
+    #[test]
+    fn what_was_done_about_each_case_is_told() {
+        let pair = |written: &str, turns: &str| (written.to_owned(), turns.to_owned());
+        let same = |written: &str| pair(written, written);
+        let none = || pair("-", "-");
+        let of = |case: Case, written: &str| pair(written, &crate::algorithm::of_text(case, written).unwrap());
+
+        let analysis = read_stages(&[CROSS, PAIRS[0], PAIRS[1], PAIRS[2], PAIRS[3], OLL, "U'", T_PERM, "U2"]);
+        // Without the turns of the top before and after, and as the turns
+        // it comes to on the case's picture, whatever side that is seen from.
+        assert_eq!(made_in(&analysis.phases), [none(), none(), of(Case::Oll(45), "F R U R' U' F'"), same(T_PERM), none()]);
+        // A pair the same however the cube was held and whichever slot it
+        // went in, the top turned from where its picture has it.
+        assert_eq!(made_in(&analysis.phases[1].parts), [same("U R U' R'"), same("U R U' R'"), pair("L' U' L", "F' U' F"), pair("L U L'", "R U R'")]);
+        assert_eq!(analysis.met().iter().map(|met| met.algorithm.clone()).collect::<Vec<_>>(), analysis.phases[1].parts.iter().chain(&analysis.phases[2..4]).map(|stage| stage.algorithm.clone()).collect::<Vec<_>>());
+
+        // In two looks, what was done is told of the second look only: the
+        // first is no way of solving the case that was met.
+        let f2l = [CROSS, PAIRS[0], PAIRS[1], PAIRS[2], PAIRS[3]];
+        let last_layer = |rest: &[&str]| read_stages(&[&f2l[..], rest].concat()).phases[2..4].to_vec();
+        let stages = last_layer(&["F R U R' U' F'", "U2", SUNE, H_PERM]);
+        assert_eq!(made_in(&stages), [none(), of(Case::Pll(cases::Pll::H), H_PERM)]);
+        assert_eq!(made_in(&stages[0].parts), [none(), of(Case::Oll(27), SUNE)]);
+        let stages = last_layer(&[SUNE, T_PERM, "U", U_PERM, "U'"]);
+        assert_eq!(made_in(&stages), [of(Case::Oll(27), SUNE), none()]);
+        assert_eq!(made_in(&stages[1].parts), [none(), same(U_PERM)]);
+
+        // The cube tipped back partway and set straight after: the same
+        // algorithm, written as it was made, and the next one as from a
+        // cube held straight.
+        let stages = last_layer(&["y R U R' U l F2 R' x", T_PERM]);
+        assert_eq!(made_in(&stages), [pair("R U R' U l F2 R'", &of(Case::Oll(27), SUNE).1), same(T_PERM)]);
+
+        // A pair taken out with the turn that then puts it in: what was
+        // done about it begins halfway through that turn.
+        let together = read_stages(&[CROSS, "L' U' L", "U' R U' R2 U R", "U R U' R'", "U2 L U L'", SUNE, T_PERM]);
+        let apart = read_stages(&[CROSS, "L' U' L", "U' R U' R' R' U R", "U R U' R'", "U2 L U L'", SUNE, T_PERM]);
+        assert_eq!(made_in(&together.phases[1].parts)[1], pair("U' R' U R", "U' F' U F"));
+        assert_eq!(made_in(&together.phases[1].parts), made_in(&apart.phases[1].parts));
     }
 
     #[test]

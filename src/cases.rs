@@ -120,6 +120,16 @@ impl Case {
         }
     }
 
+    /// The same seen from another side: the cube turned about its top by
+    /// so many quarters, as `y` turns it, and the colours called by the
+    /// sides their centres are on then, so that it is the case that has
+    /// gone round and not the colours.
+    pub fn example_from(self, quarters: u8) -> Stickers {
+        let mut cube = self.example();
+        cube.apply(Step::new(Layers::Whole, Face::U, quarters % 4, Duration::ZERO));
+        cube.recoloured(|colour| cube.side_of(colour))
+    }
+
     /// What it is called within its set: `12`, `37`, `Ga`.
     pub fn short(self) -> String {
         match self {
@@ -182,6 +192,21 @@ pub fn pll(cube: &Stickers, cross: Face) -> Option<Case> {
         PLL.iter().map(seen).collect()
     });
     table.iter().position(|case| *case == seen).map(|index| Case::Pll(PLL[index].0))
+}
+
+/// Whether the cross is whole and each pair marked in `slots` is home.
+pub(crate) fn built(cube: &Stickers, cross: Face, slots: [bool; 4]) -> bool {
+    let frame = Frame::new(cube, cross);
+    let down = normal(frame.bottom);
+    (0..4).all(|at| {
+        let beside = add(frame.out[at], frame.out[(at + 1) % 4]);
+        cube.is_home(add(down, frame.out[at])) && (!slots[at] || (cube.is_home(beside) && cube.is_home(add(down, beside))))
+    })
+}
+
+/// Whether the last layer's pieces all show the top's colour on top.
+pub(crate) fn oriented(cube: &Stickers, cross: Face) -> bool {
+    Frame::new(cube, cross).twists() == Some([0; 8])
 }
 
 static F2L_SEEN: OnceLock<Vec<[u8; 4]>> = OnceLock::new();

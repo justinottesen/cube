@@ -147,6 +147,17 @@ impl Step {
         self
     }
 
+    /// The step that turns the same layers once the cube has been rotated
+    /// by `rotation`, a whole-cube step: what was `R` is `F` after a `y`.
+    pub fn seen_after(self, rotation: Step) -> Self {
+        self.after(rotation).named()
+    }
+
+    /// Whether it is a turn of one outer layer and nothing else.
+    pub fn is_plain(self) -> bool {
+        self.layers == Layers::Face
+    }
+
     /// Reads one written step, as [`Step`] writes them and as they are
     /// written by hand: `R`, `u'`, `Uw2`, `M2'`, `x`. It is made at no time.
     pub fn parse(word: &str) -> Option<Self> {

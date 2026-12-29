@@ -11,6 +11,9 @@
 //! can be found without reading every solve again. A solve's rows are made
 //! again whenever the way of reading solves has changed since they were.
 //!
+//! And one thing is not observed at all but written down by the user: how
+//! they write the algorithms they use, in `algorithms`.
+//!
 //! The file is ordinary SQLite and meant to be readable with other tools.
 //! Times are integers: microseconds for durations, milliseconds since 1970
 //! for dates. Lists are JSON text.
@@ -22,6 +25,7 @@ use rusqlite::{Connection, OptionalExtension, params};
 use serde_json::{Value, json};
 
 use crate::Error;
+use crate::algorithm::{self, Algorithm};
 use crate::analysis::{How, Met};
 use crate::cases::{Case, Set};
 use crate::orientation::Rotation;
@@ -32,7 +36,7 @@ use crate::solution::{Action, Recorded};
 
 /// The layout of the file. Raised whenever the tables change shape, with a
 /// step added to [`Store::prepare`] that brings an older file up to date.
-const VERSION: i64 = 2;
+const VERSION: i64 = 3;
 
 const TABLES: &str = "
 CREATE TABLE sessions (
@@ -96,6 +100,28 @@ CREATE INDEX stages_by_case ON stages (stage, name);
 ALTER TABLE solves ADD COLUMN reading INTEGER NOT NULL DEFAULT 0;
 ";
 
+/// What layout 3 adds to layout 2.
+const ALGORITHMS: &str = "
+-- What was done about the case: the turns of single faces it comes to, as
+-- they would be made on the case's picture with the cube never rotated.
+-- The same turns are the same algorithm, however the cube was held. Empty
+-- where there is no telling: a skip, or a case dealt with in two looks.
+ALTER TABLE stages ADD COLUMN algorithm TEXT NOT NULL DEFAULT '';
+-- The same as it was made that time, rotations and wide turns and all.
+ALTER TABLE stages ADD COLUMN written TEXT NOT NULL DEFAULT '';
+-- How the user writes the algorithms they use. Not worked out from anything.
+CREATE TABLE algorithms (
+    -- The case, as in `stages`.
+    stage      TEXT NOT NULL,
+    name       TEXT NOT NULL,
+    -- The turns of single faces it comes to, as in `stages.algorithm`.
+    algorithm  TEXT NOT NULL,
+    -- As the user wrote it.
+    written    TEXT NOT NULL,
+    PRIMARY KEY (stage, name, algorithm)
+);
+";
+
 /// What a skip is called in `stages.name`.
 const SKIP: &str = "skip";
 
@@ -135,10 +161,47 @@ impl CaseTotals {
     }
 }
 
+/// The figures for one way a case was dealt with, over every time it was.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AlgorithmTotals {
+    /// The turns of single faces it comes to: what makes it the algorithm
+    /// it is. Empty for the times there is no telling what was done as one
+    /// algorithm, all of them together.
+    pub turns: String,
+    /// As it was made, the plainest way it ever was. Empty if it never was.
+    pub written: String,
+    /// As the user wrote it down, if they did.
+    pub yours: Option<String>,
+    pub count: usize,
+    /// All the times added up.
+    pub time: Duration,
+    pub best: Duration,
+    /// All the turns added up, as they were made.
+    pub made: usize,
+}
+
+impl AlgorithmTotals {
+    /// How it is best shown: the user's writing of it before the cube's.
+    pub fn text(&self) -> &str {
+        self.yours.as_deref().unwrap_or(&self.written)
+    }
+
+    pub fn mean(&self) -> Duration {
+        self.time / self.count.max(1) as u32
+    }
+
+    /// Turns a second over all of them together.
+    pub fn tps(&self) -> Option<f32> {
+        crate::analysis::tps(self.made, self.time)
+    }
+}
+
 /// One time a case was met, and the solve it was met in.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Occurrence {
     pub solve: i64,
+    /// The session that solve is in, and what it is called.
+    pub session_id: i64,
     pub session: String,
     /// When that solve's timer stopped.
     pub finished: SystemTime,
@@ -181,8 +244,9 @@ impl Store {
         let version: i64 = db.pragma_query_value(None, "user_version", |row| row.get(0))?;
         // What it takes to bring a file of each layout up to date.
         let steps: &[&str] = match version {
-            0 => &[TABLES, STAGES],
-            1 => &[STAGES],
+            0 => &[TABLES, STAGES, ALGORITHMS],
+            1 => &[STAGES, ALGORITHMS],
+            2 => &[ALGORITHMS],
             VERSION => &[],
             newer => return Err(format!("the file was written by a newer version of this program (layout {newer}, this one knows {VERSION})").into()),
         };
@@ -332,8 +396,8 @@ impl Store {
             all.execute("DELETE FROM stages WHERE solve_id = ?1", params![id])?;
             for (position, met) in met.iter().enumerate() {
                 all.execute(
-                    "INSERT INTO stages (solve_id, position, stage, name, how, start_us, time_us, turns, moves)
-                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+                    "INSERT INTO stages (solve_id, position, stage, name, how, start_us, time_us, turns, moves, algorithm, written)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
                     params![
                         id,
                         position as i64,
@@ -344,6 +408,8 @@ impl Store {
                         met.time.as_micros() as i64,
                         met.turns as i64,
                         met.moves,
+                        met.algorithm.as_ref().map_or("", |algorithm| &algorithm.turns),
+                        met.algorithm.as_ref().map_or("", |algorithm| &algorithm.written),
                     ],
                 )?;
             }
@@ -375,35 +441,117 @@ impl Store {
     }
 
     /// The times a case was met, or with `None` the times its stage was
-    /// skipped: the latest first, and `most` of them at most.
-    pub fn occurrences(&self, set: Set, case: Option<Case>, most: usize) -> Result<Vec<Occurrence>, Error> {
+    /// skipped: the latest first, and `most` of them at most. With
+    /// `algorithm`, only the times it was dealt with by those turns.
+    pub fn occurrences(&self, set: Set, case: Option<Case>, algorithm: Option<&str>, most: usize) -> Result<Vec<Occurrence>, Error> {
         let mut query = self.db.prepare(
-            "SELECT solves.id, sessions.name, solves.finished_ms, solves.time_us,
-                    stages.how, stages.start_us, stages.time_us, stages.turns, stages.moves
+            "SELECT solves.id, sessions.id, sessions.name, solves.finished_ms, solves.time_us,
+                    stages.how, stages.start_us, stages.time_us, stages.turns, stages.moves, stages.algorithm, stages.written
              FROM stages JOIN solves ON solves.id = stages.solve_id JOIN sessions ON sessions.id = solves.session_id
-             WHERE stages.stage = ?1 AND stages.name = ?2
-             ORDER BY solves.finished_ms DESC, solves.id DESC, stages.position DESC LIMIT ?3",
+             WHERE stages.stage = ?1 AND stages.name = ?2 AND (?3 IS NULL OR stages.algorithm = ?3)
+             ORDER BY solves.finished_ms DESC, solves.id DESC, stages.position DESC LIMIT ?4",
         )?;
-        let mut rows = query.query(params![set.name(), case.map_or(SKIP.to_owned(), Case::short), most as i64])?;
+        let mut rows = query.query(params![set.name(), case.map_or(SKIP.to_owned(), Case::short), algorithm, most as i64])?;
         let mut found = Vec::new();
         while let Some(row) = rows.next()? {
+            let turns: String = row.get(10)?;
             found.push(Occurrence {
                 solve: row.get(0)?,
-                session: row.get(1)?,
-                finished: UNIX_EPOCH + Duration::from_millis(row.get::<_, i64>(2)?.max(0) as u64),
-                solve_time: micros(row.get(3)?),
+                session_id: row.get(1)?,
+                session: row.get(2)?,
+                finished: UNIX_EPOCH + Duration::from_millis(row.get::<_, i64>(3)?.max(0) as u64),
+                solve_time: micros(row.get(4)?),
                 met: Met {
                     set,
                     case,
-                    how: how_from_text(&row.get::<_, String>(4)?)?,
-                    start: micros(row.get(5)?),
-                    time: micros(row.get(6)?),
-                    turns: row.get::<_, i64>(7)? as usize,
-                    moves: row.get(8)?,
+                    how: how_from_text(&row.get::<_, String>(5)?)?,
+                    start: micros(row.get(6)?),
+                    time: micros(row.get(7)?),
+                    turns: row.get::<_, i64>(8)? as usize,
+                    moves: row.get(9)?,
+                    algorithm: if turns.is_empty() { None } else { Some(Algorithm { turns, written: row.get(11)? }) },
                 },
             });
         }
         Ok(found)
+    }
+
+    /// The ways a case was dealt with, the most used first, and after them
+    /// the algorithms the user wrote down for it that were never used. The
+    /// times there is no telling what was done come last, as one.
+    pub fn algorithm_totals(&self, case: Case) -> Result<Vec<AlgorithmTotals>, Error> {
+        let of_case = params![case.set().name(), case.short()];
+        let mut totals: Vec<AlgorithmTotals> = Vec::new();
+        // Each way each algorithm was made, the most usual first.
+        let mut query = self.db.prepare(
+            "SELECT algorithm, written, COUNT(*), SUM(time_us), MIN(time_us), SUM(turns) FROM stages
+             WHERE stage = ?1 AND name = ?2 GROUP BY algorithm, written ORDER BY algorithm, COUNT(*) DESC, written",
+        )?;
+        let mut rows = query.query(of_case)?;
+        while let Some(row) = rows.next()? {
+            let (turns, written): (String, String) = (row.get(0)?, row.get(1)?);
+            let (count, time, best, made) = (row.get::<_, i64>(2)? as usize, micros(row.get(3)?), micros(row.get(4)?), row.get::<_, i64>(5)? as usize);
+            match totals.last_mut().filter(|last| last.turns == turns) {
+                Some(last) => {
+                    (last.count, last.time, last.best, last.made) = (last.count + count, last.time + time, last.best.min(best), last.made + made);
+                    // It is shown as the plainest way it was made, and of
+                    // those the most usual: a wide turn or a rotation in
+                    // it is as likely the cube being tipped as meant.
+                    if algorithm::roundabout(&written) < algorithm::roundabout(&last.written) {
+                        last.written = written;
+                    }
+                }
+                None => totals.push(AlgorithmTotals { turns, written, yours: None, count, time, best, made }),
+            }
+        }
+        for (turns, written) in self.written_algorithms(case)? {
+            match totals.iter_mut().find(|totals| totals.turns == turns) {
+                Some(totals) => totals.yours = Some(written),
+                None => totals.push(AlgorithmTotals { turns, written: String::new(), yours: Some(written), count: 0, time: Duration::ZERO, best: Duration::ZERO, made: 0 }),
+            }
+        }
+        totals.sort_by_key(|totals| (totals.turns.is_empty(), std::cmp::Reverse(totals.count)));
+        Ok(totals)
+    }
+
+    /// The algorithms the user wrote down for a case: the turns each comes
+    /// to, and as written.
+    fn written_algorithms(&self, case: Case) -> Result<Vec<(String, String)>, Error> {
+        let mut query = self.db.prepare("SELECT algorithm, written FROM algorithms WHERE stage = ?1 AND name = ?2 ORDER BY rowid")?;
+        let rows = query.query_map(params![case.set().name(), case.short()], |row| Ok((row.get(0)?, row.get(1)?)))?;
+        Ok(rows.collect::<Result<_, _>>()?)
+    }
+
+    /// Every algorithm the user wrote down: its case, the turns it comes
+    /// to, and as written.
+    pub fn all_written_algorithms(&self) -> Result<Vec<(Case, String, String)>, Error> {
+        let mut query = self.db.prepare("SELECT stage, name, algorithm, written FROM algorithms ORDER BY rowid")?;
+        let mut rows = query.query([])?;
+        let mut found = Vec::new();
+        while let Some(row) = rows.next()? {
+            let (stage, name): (String, String) = (row.get(0)?, row.get(1)?);
+            let case = case_from_text(&stage, &name)?.1.ok_or_else(|| format!("an algorithm for no case: {stage} {name}"))?;
+            found.push((case, row.get(2)?, row.get(3)?));
+        }
+        Ok(found)
+    }
+
+    /// Writes down how the user writes the algorithm for `case` that comes
+    /// to `turns`, in place of how they wrote it before.
+    pub fn write_algorithm(&self, case: Case, turns: &str, written: &str) -> Result<(), Error> {
+        self.db.execute(
+            "INSERT INTO algorithms (stage, name, algorithm, written) VALUES (?1, ?2, ?3, ?4)
+             ON CONFLICT (stage, name, algorithm) DO UPDATE SET written = excluded.written",
+            params![case.set().name(), case.short(), turns, written],
+        )?;
+        Ok(())
+    }
+
+    /// Forgets what the user wrote down for the algorithm for `case` that
+    /// comes to `turns`. The times it was used are solves, and stay.
+    pub fn forget_algorithm(&self, case: Case, turns: &str) -> Result<(), Error> {
+        self.db.execute("DELETE FROM algorithms WHERE stage = ?1 AND name = ?2 AND algorithm = ?3", params![case.set().name(), case.short(), turns])?;
+        Ok(())
     }
 }
 
@@ -590,7 +738,9 @@ mod tests {
     }
 
     fn met(case: Case, how: How, ms: u64, turns: usize, moves: &str) -> Met {
-        Met { set: case.set(), case: Some(case), how, start: Duration::from_millis(2_000), time: Duration::from_millis(ms), turns, moves: moves.to_owned() }
+        // Made as written, unless it took two looks.
+        let algorithm = (how != How::TwoLooks).then(|| Algorithm { turns: moves.trim_start_matches("U2 ").to_owned(), written: moves.to_owned() });
+        Met { set: case.set(), case: Some(case), how, start: Duration::from_millis(2_000), time: Duration::from_millis(ms), turns, moves: moves.to_owned(), algorithm }
     }
 
     #[test]
@@ -604,7 +754,7 @@ mod tests {
         assert_eq!(store.case_totals().unwrap(), []);
 
         let sune = met(Case::Oll(27), How::OneLook, 1_000, 7, "R U R' U R U2 R'");
-        let skip = Met { set: Set::Pll, case: None, how: How::OneLook, start: Duration::from_secs(3), time: Duration::ZERO, turns: 0, moves: String::new() };
+        let skip = Met { set: Set::Pll, case: None, how: How::OneLook, start: Duration::from_secs(3), time: Duration::ZERO, turns: 0, moves: String::new(), algorithm: None };
         let first = vec![met(Case::F2l(4), How::OneLook, 800, 3, "R U R'"), sune.clone(), skip.clone()];
         let slower = met(Case::Oll(27), How::SecondLook, 2_000, 9, "U2 R U R' U R U2 R'");
         let second = vec![met(Case::Oll(3), How::TwoLooks, 3_500, 16, "F R U R' U' F' U2 R U R' U R U2 R'"), slower.clone(), met(Case::Pll(crate::cases::Pll::Ga), How::OneLook, 2_500, 15, "x")];
@@ -621,12 +771,12 @@ mod tests {
         assert_eq!((of(Set::Pll, None).count, of(Set::Pll, None).tps()), (1, None));
 
         // The latest first, each with the solve it was in.
-        let found = store.occurrences(Set::Oll, Some(Case::Oll(27)), 10).unwrap();
+        let found = store.occurrences(Set::Oll, Some(Case::Oll(27)), None, 10).unwrap();
         assert_eq!(found.iter().map(|found| (found.solve, found.solve_time.as_secs(), found.met.clone())).collect::<Vec<_>>(), [(ids[1], 11, slower), (ids[0], 10, sune)]);
-        assert_eq!((found[0].session.as_str(), found[0].finished), ("Main", later.finished));
-        assert_eq!(store.occurrences(Set::Oll, Some(Case::Oll(27)), 1).unwrap().len(), 1);
-        assert_eq!(store.occurrences(Set::Pll, None, 10).unwrap()[0].met, skip);
-        assert_eq!(store.occurrences(Set::Oll, Some(Case::Oll(1)), 10).unwrap(), []);
+        assert_eq!((found[0].session_id, found[0].session.as_str(), found[0].finished), (session.id, "Main", later.finished));
+        assert_eq!(store.occurrences(Set::Oll, Some(Case::Oll(27)), None, 1).unwrap().len(), 1);
+        assert_eq!(store.occurrences(Set::Pll, None, None, 10).unwrap()[0].met, skip);
+        assert_eq!(store.occurrences(Set::Oll, Some(Case::Oll(1)), None, 10).unwrap(), []);
 
         // Kept again, it replaces what was kept. Altered, it is to be read again. Deleted, it is gone.
         store.keep_readings(3, &[(ids[0], Vec::new())]).unwrap();
@@ -638,26 +788,99 @@ mod tests {
     }
 
     #[test]
-    fn a_file_of_an_earlier_layout_is_brought_up_to_date() {
+    fn what_was_done_about_a_case_is_added_up_by_algorithm() {
+        let store = Store::in_memory().unwrap();
+        let session = store.create_session("Main", at(1)).unwrap();
+        let ids: Vec<i64> = (0..4).map(|_| store.add_solve(session.id, &plain(10.0)).unwrap()).collect();
+        const SUNE: &str = "R U R' U R U2 R'";
+        let made = |written: &str, turns: &str, ms: u64| Met { algorithm: Some(Algorithm { turns: turns.to_owned(), written: written.to_owned() }), ..met(Case::Oll(27), How::OneLook, ms, 7, written) };
+        let other = "L' U2 L U L' U L";
+        store
+            .keep_readings(
+                1,
+                &[
+                    (ids[0], vec![made("R U R' U l F2 R'", SUNE, 1_000)]),
+                    (ids[1], vec![made(SUNE, SUNE, 800)]),
+                    (ids[2], vec![made("R U R' U l F2 R'", SUNE, 1_200), made("y' R' U2 R U R' U R", other, 2_000)]),
+                    (ids[3], vec![met(Case::Oll(27), How::TwoLooks, 4_000, 14, "F R U R' U' F' R U R' U R U2 R'")]),
+                ],
+            )
+            .unwrap();
+
+        let totals = store.algorithm_totals(Case::Oll(27)).unwrap();
+        let figures: Vec<(&str, &str, usize, u64, u64, usize)> =
+            totals.iter().map(|totals| (totals.turns.as_str(), totals.text(), totals.count, totals.time.as_millis() as u64, totals.best.as_millis() as u64, totals.made)).collect();
+        // The most used first, each as it was made most plainly; what was no one algorithm last.
+        assert_eq!(figures, [(SUNE, SUNE, 3, 3_000, 800, 21), (other, "y' R' U2 R U R' U R", 1, 2_000, 2_000, 7), ("", "", 1, 4_000, 4_000, 14)]);
+        assert_eq!((totals[0].mean(), totals[0].tps()), (Duration::from_secs(1), Some(7.0)));
+        assert_eq!(store.algorithm_totals(Case::Oll(26)).unwrap(), []);
+
+        // The times one algorithm was used can be asked for by themselves.
+        let times = |algorithm: Option<&str>| store.occurrences(Set::Oll, Some(Case::Oll(27)), algorithm, 10).unwrap().iter().map(|found| found.solve).collect::<Vec<_>>();
+        assert_eq!((times(None), times(Some(SUNE)), times(Some(other)), times(Some(""))), (vec![ids[3], ids[2], ids[2], ids[1], ids[0]], vec![ids[2], ids[1], ids[0]], vec![ids[2]], vec![ids[3]]));
+
+        // What the user writes down goes with the algorithm it comes to, used or not.
+        store.write_algorithm(Case::Oll(27), other, "(L' U2 L) (U L' U L)").unwrap();
+        store.write_algorithm(Case::Oll(27), "R' U' R U' R' U2 R", "never used").unwrap();
+        store.write_algorithm(Case::Oll(26), "R U2 R' U' R U' R'", "R U2 R' U' R U' R'").unwrap();
+        let totals = store.algorithm_totals(Case::Oll(27)).unwrap();
+        let shown: Vec<(&str, Option<&str>, usize)> = totals.iter().map(|totals| (totals.text(), totals.yours.as_deref(), totals.count)).collect();
+        assert_eq!(shown, [(SUNE, None, 3), ("(L' U2 L) (U L' U L)", Some("(L' U2 L) (U L' U L)"), 1), ("never used", Some("never used"), 0), ("", None, 1)]);
+        assert_eq!(store.all_written_algorithms().unwrap().len(), 3);
+
+        // Written again it replaces what was written; forgotten, it is gone and the solves stay.
+        store.write_algorithm(Case::Oll(27), other, "L' U2 L U L' U L").unwrap();
+        store.forget_algorithm(Case::Oll(27), "R' U' R U' R' U2 R").unwrap();
+        store.forget_algorithm(Case::Oll(27), SUNE).unwrap();
+        let totals = store.algorithm_totals(Case::Oll(27)).unwrap();
+        assert_eq!(totals.iter().map(|totals| (totals.text(), totals.count)).collect::<Vec<_>>(), [(SUNE, 3), ("L' U2 L U L' U L", 1), ("", 1)]);
+        store.forget_algorithm(Case::Oll(27), other).unwrap();
+        assert_eq!(store.algorithm_totals(Case::Oll(27)).unwrap()[1].yours, None);
+        assert_eq!(store.all_written_algorithms().unwrap(), [(Case::Oll(26), "R U2 R' U' R U' R'".to_owned(), "R U2 R' U' R U' R'".to_owned())]);
+    }
+
+    /// A file as each earlier layout had it, with a solve in it.
+    fn earlier(layout: i64) -> Connection {
         let db = Connection::open_in_memory().unwrap();
-        db.execute_batch(TABLES).unwrap();
-        db.pragma_update(None, "user_version", 1).unwrap();
+        [TABLES, STAGES, ALGORITHMS][..layout as usize].iter().for_each(|step| db.execute_batch(step).unwrap());
+        db.pragma_update(None, "user_version", layout).unwrap();
         db.execute_batch(
             "INSERT INTO sessions (id, name, created_ms) VALUES (1, 'Old', 5);
              INSERT INTO solves (session_id, finished_ms, time_us, plus_seconds, dnf, scramble, picked_up, problems, events, after_stop, lost_moves)
              VALUES (1, 1000, 9870000, 0, 0, NULL, 'x2 y', '[]', '[[100, \"R\"]]', '[]', 0);",
         )
         .unwrap();
+        db
+    }
 
-        let store = Store::prepare(db).unwrap();
-        let version: i64 = store.db.pragma_query_value(None, "user_version", |row| row.get(0)).unwrap();
-        assert_eq!(version, VERSION);
-        // What was there is still there, and waiting to be read.
-        let solves = store.solves(1).unwrap();
-        assert_eq!((solves.len(), solves[0].1.time, solves[0].1.events.len(), solves[0].1.picked_up.len()), (1, Duration::from_millis(9_870), 1, 2));
-        assert_eq!(store.unread(1).unwrap(), solves);
-        store.keep_readings(1, &[(solves[0].0, vec![met(Case::F2l(1), How::OneLook, 500, 4, "U R U' R'")])]).unwrap();
-        assert_eq!((store.unread(1).unwrap().len(), store.case_totals().unwrap().len()), (0, 1));
+    #[test]
+    fn a_file_of_an_earlier_layout_is_brought_up_to_date() {
+        for layout in 1..VERSION {
+            let db = earlier(layout);
+            if layout >= 2 {
+                // What was kept of the solve as it was read then.
+                db.execute_batch(
+                    "INSERT INTO stages (solve_id, position, stage, name, how, start_us, time_us, turns, moves) VALUES (1, 0, 'OLL', '27', 'one_look', 0, 900000, 7, 'x');
+                     UPDATE solves SET reading = 1;",
+                )
+                .unwrap();
+            }
+            let store = Store::prepare(db).unwrap();
+            let version: i64 = store.db.pragma_query_value(None, "user_version", |row| row.get(0)).unwrap();
+            assert_eq!(version, VERSION, "from layout {layout}");
+            // What was there is still there, and waiting to be read.
+            let solves = store.solves(1).unwrap();
+            assert_eq!((solves.len(), solves[0].1.time, solves[0].1.events.len(), solves[0].1.picked_up.len()), (1, Duration::from_millis(9_870), 1, 2));
+            assert_eq!(store.unread(2).unwrap(), solves);
+            if layout >= 2 {
+                // What was kept of it says nothing yet of what was done.
+                assert_eq!(store.occurrences(Set::Oll, Some(Case::Oll(27)), None, 10).unwrap()[0].met.algorithm, None);
+            }
+            store.keep_readings(2, &[(solves[0].0, vec![met(Case::F2l(1), How::OneLook, 500, 4, "U R U' R'")])]).unwrap();
+            assert_eq!((store.unread(2).unwrap().len(), store.case_totals().unwrap().len()), (0, 1));
+            assert_eq!(store.algorithm_totals(Case::F2l(1)).unwrap()[0].text(), "U R U' R'");
+            store.write_algorithm(Case::F2l(1), "U R U' R'", "(U R U' R')").unwrap();
+        }
     }
 
     #[test]

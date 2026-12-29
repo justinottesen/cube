@@ -1,17 +1,19 @@
 //! The Algorithms tab: every case of F2L, OLL and PLL with a picture of it,
-//! how often it has come up over all the solves there are, and how it went
-//! each time.
+//! how often it has come up over all the solves there are, how it went
+//! each time, and the algorithms it was dealt with by: as the cube saw them
+//! made, or as the user writes them down.
 
 use std::cmp::Ordering;
 use std::collections::HashMap;
 use std::time::{Duration, SystemTime};
 
+use cube::algorithm;
 use cube::analysis::How;
 use cube::cases::{Case, Set};
 use cube::logbook::Logbook;
 use cube::moves::Face;
 use cube::stickers::{Place, Stickers, normal};
-use cube::store::{CaseTotals, Occurrence};
+use cube::store::{AlgorithmTotals, CaseTotals, Occurrence};
 use cube::timer::format_time;
 use eframe::egui;
 
@@ -20,6 +22,8 @@ const CASE_WIDTH: f32 = 400.0;
 const ROW_HEIGHT: f32 = 50.0;
 /// The most times of meeting a case that are listed, the latest ones.
 const MOST_LISTED: usize = 200;
+/// How many of a case's algorithms are listed before the rest are asked for.
+const FIRST_ALGORITHMS: usize = 4;
 
 /// The colours of the pictures: the cube as it is mostly held for the last
 /// layer, yellow on top and green in front, over a white cross.
@@ -60,6 +64,47 @@ const COLUMNS: [(&str, Sort, f32); 6] = [
 /// Where the names of the cases start.
 const NAME_AT: f32 = 66.0;
 
+/// A solve to go and look at, from a time a case came up in it.
+#[derive(Clone, Copy, Debug)]
+pub struct Open {
+    pub session: i64,
+    pub solve: i64,
+    /// When in the solve the case was met.
+    pub at: Duration,
+}
+
+/// An algorithm being typed in.
+struct Typing {
+    /// The turns of the algorithm this is another writing of. `None` for
+    /// one being added.
+    of: Option<String>,
+    text: String,
+    /// What was wrong with it when it was last offered.
+    problem: Option<String>,
+    /// Whether the box has still to be given the keyboard.
+    fresh: bool,
+}
+
+/// What was asked for in the column about a case.
+enum Asked {
+    Close,
+    /// To list only the times it was dealt with by these turns, or with
+    /// `None` every time again.
+    Only(Option<String>),
+    /// To list every algorithm, not the first few.
+    More,
+    /// To write the algorithm of these turns another way, starting from
+    /// this text; or with `None` to add one.
+    Type(Option<String>, String),
+    /// To keep what has been typed, or to drop it.
+    Keep,
+    Drop,
+    /// To forget what was written down for the algorithm of these turns.
+    Forget(String),
+    Open(Open),
+}
+
+
 pub struct Algorithms {
     set: Set,
     sort: Sort,
@@ -68,34 +113,114 @@ pub struct Algorithms {
     /// The case whose times are listed at the side.
     chosen: Option<Key>,
     totals: HashMap<Key, CaseTotals>,
+    /// The side each last-layer case is drawn from, where there is
+    /// anything to go by: the side its most used algorithm starts from.
+    views: HashMap<Case, u8>,
+    /// The chosen case's algorithms, the most used first, and whether all
+    /// of them are listed.
+    used: Vec<AlgorithmTotals>,
+    all_used: bool,
+    /// The one of them whose times alone are listed, by its turns.
+    only: Option<String>,
+    typing: Option<Typing>,
+    /// What there is to say about the last algorithm written down.
+    note: Option<String>,
     listed: Vec<Occurrence>,
 }
 
 impl Algorithms {
     pub fn new() -> Self {
-        Self { set: Set::Oll, sort: Sort::Case, reversed: false, chosen: None, totals: HashMap::new(), listed: Vec::new() }
+        Self {
+            set: Set::Oll,
+            sort: Sort::Case,
+            reversed: false,
+            chosen: None,
+            totals: HashMap::new(),
+            views: HashMap::new(),
+            used: Vec::new(),
+            all_used: false,
+            only: None,
+            typing: None,
+            note: None,
+            listed: Vec::new(),
+        }
     }
 
     /// Looks the figures up again: solves may have been added or deleted.
     pub fn refresh(&mut self, book: &mut Logbook) {
         self.totals = book.case_totals().into_iter().map(|totals| ((totals.set, totals.case), totals)).collect();
-        self.choose(self.chosen, book);
+        // A pair is always drawn with its slot at front right, and its
+        // algorithms written to suit.
+        let last_layer = [Set::Oll, Set::Pll].into_iter().flat_map(Set::cases);
+        self.views = last_layer
+            .filter_map(|case| {
+                let used = book.algorithms(case);
+                let most = used.iter().find(|used| !used.turns.is_empty())?;
+                Some((case, algorithm::seen_from(case, most.text())?))
+            })
+            .collect();
+        self.load(book);
+    }
+
+    /// Looks up what the column about the chosen case shows.
+    fn load(&mut self, book: &mut Logbook) {
+        let Some((set, case)) = self.chosen else {
+            self.used.clear();
+            self.listed.clear();
+            return;
+        };
+        self.used = case.map_or(Vec::new(), |case| book.algorithms(case));
+        if self.only.as_ref().is_some_and(|only| !self.used.iter().any(|used| used.turns == *only)) {
+            self.only = None;
+        }
+        self.listed = book.occurrences(set, case, self.only.as_deref(), MOST_LISTED);
     }
 
     /// Puts away the case being looked at. Returns whether there was one.
     pub fn close(&mut self) -> bool {
         self.listed.clear();
+        self.used.clear();
+        (self.only, self.typing, self.note, self.all_used) = (None, None, None, false);
         self.chosen.take().is_some()
     }
 
+    /// Goes back a step: from typing, from the times of one algorithm to
+    /// all of them, from the case. Returns whether there was a step to go.
+    pub fn back(&mut self, book: &mut Logbook) -> bool {
+        if self.typing.take().is_some() {
+            return true;
+        }
+        if self.only.take().is_some() {
+            self.load(book);
+            return true;
+        }
+        self.close()
+    }
+
     fn choose(&mut self, key: Option<Key>, book: &mut Logbook) {
+        self.close();
         self.chosen = key;
-        self.listed = key.map_or(Vec::new(), |(set, case)| book.occurrences(set, case, MOST_LISTED));
+        self.load(book);
     }
 
     /// How many times anything of this set came up, skips included.
     fn met(&self, set: Set) -> usize {
         self.totals.values().filter(|totals| totals.set == set).map(|totals| totals.count).sum()
+    }
+
+    /// The side a case is drawn from in the list.
+    fn view_of(&self, key: Key) -> u8 {
+        key.1.and_then(|case| self.views.get(&case)).copied().unwrap_or(0)
+    }
+
+    /// The side the chosen case is drawn from in its column: the side the
+    /// algorithm starts from whose times are being listed, if one is.
+    fn view_shown(&self, key: Key) -> u8 {
+        let picked = || {
+            let (case, only) = (key.1.filter(|case| case.set() != Set::F2l)?, self.only.as_ref()?);
+            algorithm::seen_from(case, self.used.iter().find(|used| used.turns == *only)?.text())
+        };
+        picked().unwrap_or(self.view_of(key))
     }
 
     /// The rows of the set on show, in the order asked for. Cases that
@@ -128,12 +253,16 @@ impl Algorithms {
         rows
     }
 
-    pub fn show(&mut self, ui: &mut egui::Ui, book: &mut Logbook) {
+    /// Shows the page. Returns the solve to go and look at, if one of the
+    /// times a case came up was asked to be replayed.
+    pub fn show(&mut self, ui: &mut egui::Ui, book: &mut Logbook) -> Option<Open> {
+        let mut open = None;
         if let Some(key) = self.chosen {
-            let mut close = false;
-            egui::Panel::right("case").resizable(false).exact_size(CASE_WIDTH).show(ui, |ui| close = self.case_column(ui, key));
-            if close {
-                self.close();
+            let (mut typing, mut asked) = (self.typing.take(), None);
+            egui::Panel::right("case").resizable(false).exact_size(CASE_WIDTH).show(ui, |ui| asked = self.case_column(ui, key, &mut typing));
+            self.typing = typing;
+            if let Some(asked) = asked {
+                open = self.act(asked, key, book);
             }
         }
         egui::CentralPanel::default().show(ui, |ui| {
@@ -166,13 +295,51 @@ impl Algorithms {
                 self.choose((self.chosen != Some(key)).then_some(key), book);
             }
         });
+        open
+    }
+
+    /// Does what was asked for in the column about a case.
+    fn act(&mut self, asked: Asked, (_, case): Key, book: &mut Logbook) -> Option<Open> {
+        match asked {
+            Asked::Close => drop(self.close()),
+            Asked::Only(only) => {
+                self.only = only;
+                self.load(book);
+            }
+            Asked::More => self.all_used = true,
+            Asked::Type(of, text) => (self.typing, self.note) = (Some(Typing { of, text, problem: None, fresh: true }), None),
+            Asked::Drop => self.typing = None,
+            Asked::Keep => {
+                let (Some(case), Some(typing)) = (case, self.typing.as_mut()) else {
+                    return None;
+                };
+                match book.write_algorithm(case, &typing.text, typing.of.as_deref()) {
+                    Ok(turns) => {
+                        // Written over one that was used, as something else: that one stays.
+                        let another = typing.of.as_ref().is_some_and(|of| *of != turns && self.used.iter().any(|used| used.turns == *of && used.count > 0));
+                        self.note = another.then(|| "That comes to other turns than the one it was written over, so it is listed as an algorithm of its own.".to_owned());
+                        self.typing = None;
+                        self.refresh(book);
+                    }
+                    Err(problem) => (typing.problem, typing.fresh) = (Some(problem), true),
+                }
+            }
+            Asked::Forget(turns) => {
+                if let Some(case) = case {
+                    book.forget_algorithm(case, &turns);
+                    self.note = None;
+                    self.refresh(book);
+                }
+            }
+            Asked::Open(open) => return Some(open),
+        }
+        None
     }
 
     /// What all the figures of the set on show are figures of.
     fn summary(&self) -> String {
         let met = self.met(self.set);
         let skipped = self.totals.get(&(self.set, None)).map_or(0, |totals| totals.count);
-        let times = |count: usize| if count == 1 { "1 time".to_owned() } else { format!("{count} times") };
         match self.set {
             Set::F2l if met == 1 => "1 pair, over all sessions".to_owned(),
             Set::F2l => format!("{met} pairs, over all sessions"),
@@ -224,7 +391,7 @@ impl Algorithms {
             painter.rect_filled(rect, 4.0, ui.visuals().faint_bg_color);
         }
         let picture = egui::Rect::from_center_size(egui::pos2(rect.left() + 8.0 + ROW_HEIGHT / 2.0, rect.center().y), egui::Vec2::splat(ROW_HEIGHT - 6.0));
-        picture_of(painter, picture, key);
+        picture_of(painter, picture, key, self.view_of(key));
 
         let totals = self.totals.get(&key);
         let colour = if totals.is_some() { ui.visuals().text_color() } else { ui.visuals().weak_text_color() };
@@ -241,19 +408,24 @@ impl Algorithms {
         response.on_hover_cursor(egui::CursorIcon::PointingHand).clicked()
     }
 
-    /// The column about the chosen case: its picture, its figures, and the
-    /// times it came up. Returns whether it was asked to close.
-    fn case_column(&self, ui: &mut egui::Ui, key: Key) -> bool {
-        let mut close = false;
+    /// The column about the chosen case: its picture, its figures, the
+    /// algorithms it was dealt with by and the times it came up. Returns
+    /// what was asked for in it.
+    fn case_column(&self, ui: &mut egui::Ui, key: Key, typing: &mut Option<Typing>) -> Option<Asked> {
+        let mut asked = None;
         ui.add_space(6.0);
         ui.horizontal(|ui| {
             ui.strong(name_of(key));
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| close = ui.button("Close").clicked());
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if ui.button("Close").clicked() {
+                    asked = Some(Asked::Close);
+                }
+            });
         });
         ui.separator();
         ui.horizontal(|ui| {
             let (response, painter) = ui.allocate_painter(egui::Vec2::splat(132.0), egui::Sense::hover());
-            picture_of(&painter, response.rect, key);
+            picture_of(&painter, response.rect, key, self.view_shown(key));
             ui.add_space(8.0);
             let Some(totals) = self.totals.get(&key) else {
                 ui.weak("Has not come up yet.");
@@ -271,45 +443,186 @@ impl Algorithms {
             });
         });
         ui.add_space(8.0);
-        let count = self.totals.get(&key).map_or(0, |totals| totals.count);
+        let now = SystemTime::now();
+        ui.spacing_mut().scroll = egui::style::ScrollStyle::solid();
+        egui::ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
+            if let Some(case) = key.1 {
+                self.algorithm_list(ui, case, typing, &mut asked);
+                ui.add_space(6.0);
+                ui.separator();
+            }
+            self.times_list(ui, key, now, &mut asked);
+        });
+        asked
+    }
+
+    /// The algorithms the chosen case was dealt with by, the most used
+    /// first, each to be written another way; and after them the ones
+    /// written down that have not been used.
+    fn algorithm_list(&self, ui: &mut egui::Ui, case: Case, typing: &mut Option<Typing>, asked: &mut Option<Asked>) {
+        let free = typing.is_none();
+        let small = |text: &str| egui::Button::new(egui::RichText::new(text).size(11.5)).small();
+        ui.horizontal(|ui| {
+            ui.weak("Algorithms");
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if ui.add_enabled(free, small("Add")).on_hover_text("Write down an algorithm for this case").clicked() {
+                    *asked = Some(Asked::Type(None, String::new()));
+                }
+            });
+        });
+        let (told, untold): (Vec<&AlgorithmTotals>, Vec<&AlgorithmTotals>) = self.used.iter().partition(|used| !used.turns.is_empty());
+        if told.is_empty() && free {
+            ui.weak(if case.set() == Set::F2l { "None seen yet, and none written down." } else { "None seen in one look yet, and none written down." });
+        }
+        // All of them if one further down is the one picked.
+        let picked_at = told.iter().position(|used| Some(&used.turns) == self.only.as_ref());
+        let shown = if self.all_used || picked_at.is_some_and(|at| at >= FIRST_ALGORITHMS) { told.len() } else { told.len().min(FIRST_ALGORITHMS) };
+        for used in &told[..shown] {
+            ui.add_space(4.0);
+            if let Some(typing) = typing.as_mut().filter(|typing| typing.of.as_ref() == Some(&used.turns)) {
+                typing_box(ui, typing, asked);
+                continue;
+            }
+            let picked = self.only.as_ref() == Some(&used.turns);
+            let text = egui::RichText::new(used.text()).font(egui::FontId::monospace(13.0));
+            let hint = if picked { "List every time the case came up again" } else { "List only the times it was done this way" };
+            if ui.add(egui::Button::selectable(picked, text)).on_hover_text(hint).clicked() {
+                *asked = Some(Asked::Only((!picked).then(|| used.turns.clone())));
+            }
+            ui.horizontal(|ui| {
+                ui.label(egui::RichText::new(algorithm_figures(used)).weak().size(11.5));
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if used.yours.is_some() && ui.add_enabled(free, small("Forget")).on_hover_text("Forget how you wrote it. The solves it was used in stay.").clicked() {
+                        *asked = Some(Asked::Forget(used.turns.clone()));
+                    }
+                    if ui.add_enabled(free, small("Edit")).on_hover_text("Write it the way you write it").clicked() {
+                        *asked = Some(Asked::Type(Some(used.turns.clone()), used.text().to_owned()));
+                    }
+                });
+            });
+            if let Some(setup) = algorithm::setup(used.text()) {
+                // What to do to a solved cube to try this one on.
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(egui::RichText::new("Set up").weak().size(11.5)).on_hover_text("Done on a solved cube, these turns bring the case up, held ready for this algorithm");
+                    ui.label(egui::RichText::new(setup).font(egui::FontId::monospace(11.5)));
+                });
+            }
+        }
+        if shown < told.len() {
+            ui.add_space(2.0);
+            if ui.link(format!("{} more", told.len() - shown)).clicked() {
+                *asked = Some(Asked::More);
+            }
+        }
+        if let Some(typing) = typing.as_mut().filter(|typing| typing.of.is_none()) {
+            ui.add_space(4.0);
+            typing_box(ui, typing, asked);
+        }
+        if let Some(note) = &self.note {
+            ui.add_space(2.0);
+            ui.weak(note);
+        }
+        for used in untold {
+            // Dealt with, but by nothing that is one algorithm for the case.
+            ui.add_space(4.0);
+            let picked = self.only.as_deref() == Some("");
+            let how = if case.set() == Set::F2l { "in a way that is not made out" } else { "in two looks" };
+            let text = egui::RichText::new(format!("{} {how}, mean {}", times(used.count), format_time(used.mean()))).size(11.5);
+            if ui.add(egui::Button::selectable(picked, text)).clicked() {
+                *asked = Some(Asked::Only((!picked).then(String::new)));
+            }
+        }
+    }
+
+    /// The times the chosen case came up, the latest first, or those of
+    /// them that it was dealt with by the algorithm picked.
+    fn times_list(&self, ui: &mut egui::Ui, key: Key, now: SystemTime, asked: &mut Option<Asked>) {
+        let count = match &self.only {
+            Some(only) => self.used.iter().find(|used| used.turns == *only).map_or(0, |used| used.count),
+            None => self.totals.get(&key).map_or(0, |totals| totals.count),
+        };
         if self.listed.is_empty() {
-            return close;
+            return;
         }
         ui.horizontal(|ui| {
-            ui.weak(if count > self.listed.len() { format!("The latest {} of {count} times", self.listed.len()) } else { "Each time it came up".to_owned() });
+            let latest = count > self.listed.len();
+            ui.weak(match (&self.only, latest) {
+                (None, false) => "Each time it came up".to_owned(),
+                (None, true) => format!("The latest {} of {count} times", self.listed.len()),
+                (Some(_), false) => "Each time it was done this way".to_owned(),
+                (Some(_), true) => format!("The latest {} of {count} times this way", self.listed.len()),
+            });
             if key.1.is_some() {
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| ui.weak(columns("time", "turns", "tps")));
             }
         });
-        let now = SystemTime::now();
-        ui.spacing_mut().scroll = egui::style::ScrollStyle::solid();
-        egui::ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
-            for found in &self.listed {
-                ui.add_space(4.0);
-                ui.horizontal(|ui| {
-                    ui.label(format!("{}, in a solve of {}", age(found.finished, now), format_time(found.solve_time)));
-                    match found.met.how {
-                        How::OneLook => {}
-                        How::TwoLooks => drop(ui.weak("in two looks")),
-                        How::SecondLook => drop(ui.weak("as a second look")),
-                    }
-                    if key.1.is_some() {
-                        let tps = cube::analysis::tps(found.met.turns, found.met.time).map_or("-".to_owned(), |tps| format!("{tps:.1}"));
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            ui.label(columns(&format_time(found.met.time), &found.met.turns.to_string(), &tps));
-                        });
+        for found in &self.listed {
+            ui.add_space(4.0);
+            ui.horizontal(|ui| {
+                ui.label(format!("{}, in a solve of {}", age(found.finished, now), format_time(found.solve_time)));
+                match found.met.how {
+                    How::OneLook => {}
+                    How::TwoLooks => drop(ui.weak("in two looks")),
+                    How::SecondLook => drop(ui.weak("as a second look")),
+                }
+                if key.1.is_some() {
+                    let tps = cube::analysis::tps(found.met.turns, found.met.time).map_or("-".to_owned(), |tps| format!("{tps:.1}"));
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        ui.label(columns(&format_time(found.met.time), &found.met.turns.to_string(), &tps));
+                    });
+                }
+            });
+            ui.horizontal(|ui| {
+                ui.weak(&found.session);
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    let replay = egui::Button::new(egui::RichText::new("Replay").size(11.5)).small();
+                    if ui.add(replay).on_hover_text("Watch that solve from where this came up").clicked() {
+                        *asked = Some(Asked::Open(Open { session: found.session_id, solve: found.solve, at: found.met.start }));
                     }
                 });
-                ui.horizontal_wrapped(|ui| {
-                    ui.weak(&found.session);
-                    if !found.met.moves.is_empty() {
-                        ui.label(egui::RichText::new(&found.met.moves).font(egui::FontId::monospace(11.0)));
-                    }
-                });
+            });
+            if !found.met.moves.is_empty() {
+                ui.horizontal_wrapped(|ui| ui.label(egui::RichText::new(&found.met.moves).font(egui::FontId::monospace(11.0))));
             }
-        });
-        close
+        }
     }
+}
+
+/// The box an algorithm is typed in, with what was wrong with it the last
+/// time it was offered. Enter keeps it.
+fn typing_box(ui: &mut egui::Ui, typing: &mut Typing, asked: &mut Option<Asked>) {
+    let line = egui::TextEdit::singleline(&mut typing.text).font(egui::FontId::monospace(13.0)).desired_width(f32::INFINITY).hint_text("R U R' U' ...");
+    let response = ui.add(line);
+    if std::mem::take(&mut typing.fresh) {
+        response.request_focus();
+    }
+    let entered = response.lost_focus() && ui.input(|input| input.key_pressed(egui::Key::Enter));
+    ui.horizontal(|ui| {
+        if ui.button("Save").clicked() || entered {
+            *asked = Some(Asked::Keep);
+        }
+        if ui.button("Cancel").clicked() {
+            *asked = Some(Asked::Drop);
+        }
+    });
+    if let Some(problem) = &typing.problem {
+        ui.colored_label(ui.visuals().warn_fg_color, problem);
+    }
+}
+
+/// So many times, in words.
+fn times(count: usize) -> String {
+    if count == 1 { "1 time".to_owned() } else { format!("{count} times") }
+}
+
+/// Whose writing of an algorithm is shown, and how it has gone.
+fn algorithm_figures(used: &AlgorithmTotals) -> String {
+    let whose = if used.yours.is_some() { "yours" } else { "as the cube saw it" };
+    if used.count == 0 {
+        return format!("{whose}, not used yet");
+    }
+    let tps = used.tps().map_or(String::new(), |tps| format!(", {tps:.1} tps"));
+    format!("{whose}, {}, mean {}, best {}{tps}", times(used.count), format_time(used.mean()), format_time(used.best))
 }
 
 /// Three figures at the right-hand end of a line, in columns.
@@ -366,9 +679,10 @@ fn sides_at(place: Place) -> impl Iterator<Item = Face> {
     })
 }
 
-/// Draws a case, or for none a stage with nothing to do.
-fn picture_of(painter: &egui::Painter, rect: egui::Rect, (set, case): Key) {
-    let cube = case.map_or_else(Stickers::solved, Case::example);
+/// Draws a case as seen from one of its sides, counted as
+/// [`Case::example_from`] counts them; or for none, a stage with nothing to do.
+fn picture_of(painter: &egui::Painter, rect: egui::Rect, (set, case): Key, from: u8) {
+    let cube = case.map_or_else(Stickers::solved, |case| case.example_from(from));
     match set {
         Set::F2l => corner_view(painter, rect, &cube),
         Set::Oll => top_view(painter, rect, &cube, false),

@@ -35,7 +35,7 @@ use eframe::egui;
 use tokio::sync::mpsc as async_mpsc;
 
 use crate::Options;
-use crate::algorithms::Algorithms;
+use crate::algorithms::{Algorithms, Open};
 
 /// How long one quarter turn takes on screen when nothing is waiting behind it.
 const TURN_TIME: f32 = 0.11;
@@ -721,6 +721,23 @@ impl App {
         }
     }
 
+    /// Goes to a solve that a case came up in, whichever session it is in,
+    /// with its replay standing where the case was met.
+    fn open_solve(&mut self, open: Open, now: Instant) {
+        self.show_tab(Tab::Solve, now);
+        if self.tab != Tab::Solve {
+            return;
+        }
+        // Another session's solves take the place of the ones on show.
+        self.inspect(None);
+        if let Some(index) = self.book.find_solve(open.session, open.solve) {
+            self.inspect(Some(index));
+            if let Some(replay) = &mut self.replay {
+                replay.seek(open.at);
+            }
+        }
+    }
+
     fn delete_solve(&mut self, index: usize) {
         if self.book.delete_solve(index) {
             self.inspect(None);
@@ -830,9 +847,10 @@ impl App {
             return;
         }
         if self.tab == Tab::Algorithms {
-            // No timer here to start. Escape puts away the case being
-            // looked at, or with none goes back to the timer.
-            if ui.input(|input| input.key_pressed(egui::Key::Escape)) && !self.algorithms.close() {
+            // No timer here to start. Escape goes back a step: out of
+            // what is being typed, out of the case being looked at, and
+            // with nothing of the kind, back to the timer.
+            if ui.input(|input| input.key_pressed(egui::Key::Escape)) && !self.algorithms.back(&mut self.book) {
                 self.show_tab(Tab::Solve, now);
             }
             return;
@@ -1338,7 +1356,9 @@ impl eframe::App for App {
             ui.add_space(4.0);
         });
         if self.tab == Tab::Algorithms {
-            self.algorithms.show(ui, &mut self.book);
+            if let Some(open) = self.algorithms.show(ui, &mut self.book) {
+                self.open_solve(open, now);
+            }
             self.take_screenshot(&ui.ctx().clone());
             return;
         }

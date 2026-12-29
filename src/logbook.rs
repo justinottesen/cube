@@ -9,12 +9,13 @@ use std::path::PathBuf;
 use std::time::SystemTime;
 
 use crate::Error;
+use crate::algorithm;
 use crate::analysis::{Met, READING};
 use crate::cases::{Case, Set};
 use crate::penalty::Outcome;
 use crate::session::{Session, Solve, Unsaved};
 use crate::stats::Stats;
-use crate::store::{CaseTotals, Occurrence, Store, StoredSession};
+use crate::store::{AlgorithmTotals, CaseTotals, Occurrence, Store, StoredSession};
 
 pub struct Logbook {
     /// The timer, the scramble, and the solves of the session on show.
@@ -64,6 +65,7 @@ impl Logbook {
                 (book.store, book.sessions) = (Some(store), sessions);
                 book.show_session(current);
                 book.catch_up();
+                book.read_algorithms_again();
             }
             Err(error) => book.error = Some(format!("{}: {error}", path.display())),
         }
@@ -122,9 +124,80 @@ impl Logbook {
     }
 
     /// The times a case was met in any session, or with `None` the times
-    /// its stage was skipped: the latest first, `most` at most.
-    pub fn occurrences(&mut self, set: Set, case: Option<Case>, most: usize) -> Vec<Occurrence> {
-        self.stored(|store, _| store.occurrences(set, case, most)).unwrap_or_default()
+    /// its stage was skipped: the latest first, `most` at most. With
+    /// `algorithm`, only the times it was dealt with by those turns.
+    pub fn occurrences(&mut self, set: Set, case: Option<Case>, algorithm: Option<&str>, most: usize) -> Vec<Occurrence> {
+        self.stored(|store, _| store.occurrences(set, case, algorithm, most)).unwrap_or_default()
+    }
+
+    /// The ways a case was dealt with in any session, the most used first,
+    /// along with the algorithms written down for it.
+    ///
+    /// A pair's are written as they are made on its picture, the slot at
+    /// front right: the same way of putting a pair in is one algorithm
+    /// whichever slot it went in, and reads differently for each.
+    pub fn algorithms(&mut self, case: Case) -> Vec<AlgorithmTotals> {
+        let mut found = self.stored(|store, _| store.algorithm_totals(case)).unwrap_or_default();
+        if case.set() == Set::F2l {
+            for used in &mut found {
+                if let Some(shown) = algorithm::on_picture(case, &used.written) {
+                    used.written = shown;
+                }
+            }
+        }
+        found
+    }
+
+    /// Writes down an algorithm for a case as the user writes it. It has to
+    /// solve the case. `instead_of` is the turns of an algorithm that this
+    /// is to be the writing of: if what was written comes to other turns,
+    /// it is another algorithm, and takes the place of what was written
+    /// down for that one.
+    ///
+    /// Returns the turns it comes to, or what is wrong with it.
+    pub fn write_algorithm(&mut self, case: Case, written: &str, instead_of: Option<&str>) -> Result<String, String> {
+        let written = written.split_whitespace().collect::<Vec<_>>().join(" ");
+        let turns = algorithm::of_text(case, &written).map_err(|mistake| mistake.to_string())?;
+        let kept = self.stored(|store, _| {
+            if let Some(before) = instead_of.filter(|&before| before != turns) {
+                store.forget_algorithm(case, before)?;
+            }
+            store.write_algorithm(case, &turns, &written)
+        });
+        match kept {
+            Some(()) => Ok(turns),
+            None => Err(self.error.clone().unwrap_or_else(|| "There is no file to keep it in.".to_owned())),
+        }
+    }
+
+    /// Forgets what was written down for one of a case's algorithms.
+    pub fn forget_algorithm(&mut self, case: Case, turns: &str) {
+        self.stored(|store, _| store.forget_algorithm(case, turns));
+    }
+
+    /// Works out again which turns each algorithm written down comes to,
+    /// which is what it is matched to solves by: the working-out may have
+    /// changed since it was written down.
+    fn read_algorithms_again(&mut self) {
+        for (case, turns, written) in self.stored(|store, _| store.all_written_algorithms()).unwrap_or_default() {
+            if let Some(now) = algorithm::of_text(case, &written).ok().filter(|now| *now != turns) {
+                self.stored(|store, _| {
+                    store.forget_algorithm(case, &turns)?;
+                    store.write_algorithm(case, &now, &written)
+                });
+            }
+        }
+    }
+
+    /// Puts the session on show that a stored solve is in. Returns where
+    /// the solve is among its solves, counted from the oldest at 0: `None`
+    /// if it is not there any more, or during a solve.
+    pub fn find_solve(&mut self, session: i64, solve: i64) -> Option<usize> {
+        let index = self.sessions.iter().position(|stored| stored.id == session)?;
+        if index != self.current && !self.show_session(index) {
+            return None;
+        }
+        self.solve_ids.iter().position(|&id| id == Some(solve))
     }
 
     /// Puts one of the stored sessions on show. Returns whether it did: not
